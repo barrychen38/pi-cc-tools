@@ -2,9 +2,18 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { AssistantMessageComponent, InteractiveMode, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import {
+	AssistantMessageComponent, InteractiveMode, ToolExecutionComponent,
+	createReadToolDefinition, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition,
+	createWriteToolDefinition, createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import {
 	CombinedAutocompleteProvider,
+	getCapabilities,
+	getKeybindings,
+	setKeybindings,
+	KeybindingsManager,
+	setCapabilities,
 	Container,
 	Text,
 	visibleWidth,
@@ -12,8 +21,14 @@ import {
 	type Component,
 } from "@earendil-works/pi-tui";
 import { initTheme, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
+import { createCodemodeToolDefinition } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/tool.js";
+import type { ToolRenderers, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
 
 initTheme("dark", false);
+const nativeThinkingColor = theme.getFgAnsi("thinkingText");
+const testKeybindings = new KeybindingsManager({ "app.tools.expand": { defaultKeys: "ctrl+o" } });
+setKeybindings(testKeybindings);
+const testPng = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==";
 
 type ToolDefinition = {
 	name: string;
@@ -45,11 +60,27 @@ class FakeEventBus extends Map<string, Array<(...args: unknown[]) => unknown>> {
 
 class FakePi {
 	tools = new Map<string, ToolDefinition>();
+	renderers: ToolRendererResolver[] = [];
+	messageRenderers = new Map<string, unknown>();
 	events = new FakeEventBus();
 	commands: Array<{ name: string; source: string; sourceInfo: { path: string; baseDir?: string } }> = [];
 
 	registerTool(definition: ToolDefinition): void {
 		this.tools.set(definition.name, definition);
+	}
+
+	registerToolRenderer(resolver: ToolRendererResolver): void {
+		this.renderers.push(resolver);
+	}
+
+	resolveRenderers(name: string, base: ToolRenderers | undefined): ToolRenderers | undefined {
+		const resolve = (index: number): ToolRenderers | undefined => this.renderers[index]
+			? this.renderers[index](name, () => resolve(index + 1)) : base;
+		return resolve(0);
+	}
+
+	registerMessageRenderer(name: string, renderer: unknown): void {
+		this.messageRenderers.set(name, renderer);
 	}
 
 	registerCommand(): void {}
@@ -170,6 +201,350 @@ assert(typeof fakePi.tools.get("bash")?.promptSnippet === "string", "bash lost i
 assert(Array.isArray(fakePi.tools.get("bash")?.promptGuidelines), "bash lost its prompt guidelines");
 console.log("OK  built-in metadata: constrained sampling and compatibility fields are preserved");
 
+// Display overrides preserve all native model-facing metadata.
+{
+	const definitions = [createReadToolDefinition(cwd), createBashToolDefinition(cwd),
+		createEditToolDefinition(cwd), createWriteToolDefinition(cwd), createGrepToolDefinition(cwd),
+		createFindToolDefinition(cwd), createLsToolDefinition(cwd)];
+	for (const native of definitions) {
+		const actual = fakePi.tools.get(native.name)!;
+		for (const field of ["description", "promptSnippet", "promptGuidelines", "outputSchema", "constrainedSampling", "executionMode", "exposure"]) {
+			assert(JSON.stringify(actual[field]) === JSON.stringify(native[field as keyof typeof native]), `${native.name} lost native ${field}`);
+		}
+		assert(typeof actual.prepareArguments === typeof native.prepareArguments, `${native.name} lost argument preparation`);
+	}
+	console.log("OK  built-in definitions: all prompt and structured-output metadata preserved");
+}
+
+// Execution context reaches native Bash environment and read's model image limits.
+{
+	const dir = mkdtempSync(join(tmpdir(), "pi-cc-context-test-"));
+	try {
+		const context = { cwd: dir, thinkingLevel: "medium", model: { id: "test-model", provider: "test-provider", input: ["text"] },
+			sessionManager: { getSessionId: () => "test-session", getSessionFile: () => undefined } };
+		const command = "node -e 'process.stdout.write(JSON.stringify({session:process.env.PI_SESSION_ID,model:process.env.PI_MODEL,provider:process.env.PI_PROVIDER,level:process.env.PI_REASONING_LEVEL}))'";
+		const bash = fakePi.tools.get("bash")!;
+		const result = await bash.execute!("context-bash", { command }, undefined, undefined, context);
+		const text = (result.content as Array<{ text?: string }>)[0].text!;
+		assert(text === JSON.stringify({ session: "test-session", model: "test-model", provider: "test-provider", level: "medium" }), "Bash lost session/model context");
+		assert((result.structuredContent as { output?: string }).output === text, "Bash lost structured output");
+		const path = join(dir, "image.png");
+		writeFileSync(path, Buffer.from(testPng, "base64"));
+		const read = fakePi.tools.get("read")!;
+		const image = await read.execute!("context-read", { path }, undefined, undefined, context);
+		assert((image.details as { imageUnsupportedByModel?: string }).imageUnsupportedByModel === context.model.id, "read lost non-vision model context");
+		const component = toolComponent("read", { path }, image);
+		for (const expanded of [false, true]) {
+			component.setExpanded(expanded);
+			const output = plain(component.render(width));
+			assert(output.includes("image.png") && output.includes("test-model does not support images"), "read hid the image filename or model warning");
+		}
+		const resized = await read.execute!("context-resize", { path }, undefined, undefined, {
+			...context, model: { ...context.model, input: ["text", "image"], inputLimits: { images: { resize: { maxBytes: 1 } } } },
+		});
+		assert(!(resized.content as Array<{ type: string }>).some((block) => block.type === "image"), "read ignored the model image size limit");
+		assert((image.structuredContent as { type?: string }).type === "image", "read lost its programmatic image result");
+		console.log("OK  execution context: Bash environment, read model/image limits and structured results");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// Hidden images remain visible as a count outside the text preview budget.
+{
+	const caps = getCapabilities();
+	try {
+		for (const name of ["read", "mcp__images__render"]) {
+			const definition = fakePi.tools.get(name) ?? { name, label: name, description: "test", parameters: {} };
+			const result = { content: [{ type: "image", data: testPng, mimeType: "image/png" }, { type: "image", data: testPng, mimeType: "image/png" }] };
+			const original = JSON.stringify(result);
+			const component = toolComponent(name, {}, result, definition);
+			setCapabilities({ ...caps, images: null });
+			for (const text of ["", "one\ntwo\nthree\nfour\nfive"]) {
+				component.updateResult({ ...result, content: [...result.content, { type: "text", text }] } as never, false);
+				for (const expanded of [false, true]) {
+					component.setExpanded(expanded);
+					assert(plain(component.render(width)).includes("2 images"), `${name} hid disabled images`);
+					component.setShowImages(true);
+					assert(plain(component.render(width)).includes("2 images"), `${name} hid images in an unsupported terminal`);
+					setCapabilities({ ...caps, images: "kitty" });
+					component.invalidate();
+					assert(!plain(component.render(width)).includes("2 images"), `${name} duplicated visible images`);
+					assert((component as unknown as { imageComponents: Component[] }).imageComponents.length === 2, `${name} lost native image components`);
+					component.setShowImages(false);
+					assert(plain(component.render(width)).includes("2 images"), `${name} hid images when toggled off`);
+					setCapabilities({ ...caps, images: null });
+				}
+			}
+			for (const isError of [false, true]) {
+				for (const partial of [false, true]) {
+					component.updateResult({ ...result, isError } as never, partial);
+					for (const expanded of [false, true]) {
+						component.setExpanded(expanded);
+						assert(plain(component.render(width)).includes("2 images"), `${name} hid images in partial/error results`);
+						assert(component.render(12).every((line) => visibleWidth(line) <= 12), `${name} image notice overflowed narrow width`);
+					}
+				}
+			}
+			assert(JSON.stringify(result) === original, "image rendering changed result content");
+		}
+		console.log("OK  hidden images: read/MCP counts outside previews, native display and toggles preserved");
+	} finally {
+		setCapabilities(caps);
+	}
+}
+
+// Expansion hints follow custom bindings, including an unbound action.
+{
+	const previous = getKeybindings();
+	try {
+		for (const keys of [["ctrl+e"], []]) {
+			setKeybindings(new KeybindingsManager({ "app.tools.expand": { defaultKeys: "ctrl+o" } }, { "app.tools.expand": keys }));
+			const output = "one\ntwo\nthree\nfour";
+			const read = toolComponent("read", { path: "test.txt" }, { content: [{ type: "text", text: output }] });
+			const native = createCodemodeToolDefinition();
+			const definition = { ...native, ...fakePi.resolveRenderers("codemode", native) };
+			const code = toolComponent("codemode", { code: "text(1)" }, { content: [{ type: "text", text: output }], details: { calls: [0, 1, 2, 3].map((index) => ({ id: String(index), name: "read", args: "{}", status: "ok" })) } }, definition as never);
+			const thought = new AssistantMessageComponent({ role: "assistant", content: [{ type: "thinking", thinking: output }] } as never);
+			for (const component of [read, code, thought]) {
+				const rendered = plain(component.render(width));
+				assert(!rendered.includes("ctrl+o"), "preview hardcoded the default expand key");
+				assert(keys.length === 0 ? !rendered.includes("to expand") : rendered.includes("ctrl+e to expand"), "preview did not follow the effective expand binding");
+			}
+		}
+		console.log("OK  expand hints: custom and unbound keys follow host configuration");
+	} finally {
+		setKeybindings(previous);
+	}
+}
+
+// Write/edit expansion uses the configured body limit in every result path.
+{
+	const dir = mkdtempSync(join(tmpdir(), "pi-cc-diff-limit-"));
+	try {
+		mkdirSync(join(dir, ".pi"));
+		writeFileSync(join(dir, ".pi", "settings.json"), JSON.stringify({ expandedPreviewMaxLines: 2 }));
+		const text = Array.from({ length: 10 }, (_, index) => `+body-line-${index}`).join("\n");
+		for (const name of ["write", "edit"]) {
+			for (const result of [
+				{ content: [{ type: "text", text }] },
+				{ content: [{ type: "text", text }], isError: true },
+				{ content: [], details: { diff: text, piCcTools: { diffSummary: { added: 10, removed: 0, newFile: false } } } },
+				{ content: [], details: { piCcTools: { renderedDiff: text, diffSummary: { added: 10, removed: 0, newFile: false } } } },
+			]) {
+				const component = toolComponent(name, { path: "test.txt" }, result, fakePi.tools.get(name), dir);
+				component.setExpanded(true);
+				const rendered = plain(component.render(width));
+				assert(rendered.includes("body-line-0") && rendered.includes("body-line-1"), `${name} dropped the visible diff prefix`);
+				assert(!rendered.includes("body-line-2") && rendered.includes("…"), `${name} ignored the expanded preview limit`);
+				assert(rendered.includes("+10") || !result.details, `${name} dropped diff summary metadata`);
+				assert(component.render(20).every((line) => visibleWidth(line) <= 20), `${name} exceeded narrow width`);
+			}
+		}
+		console.log("OK  diff limit: write/edit plain, delta, errors and fallback obey settings");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// Codemode only replaces presentation; execution and loadout metadata stay native.
+{
+	const native = createCodemodeToolDefinition();
+	const adapter = fakePi.resolveRenderers("codemode", native);
+	assert(adapter?.renderShell === "self", "codemode did not install its compact renderer");
+	assert(fakePi.resolveRenderers("Agent", native) === native, "codemode resolver changed another tool");
+	assert(!fakePi.tools.has("codemode"), "codemode executor was re-registered");
+	const definition = { ...native, ...adapter };
+	assert(definition.execute === native.execute && definition.prepareLoadout === native.prepareLoadout,
+		"codemode renderer changed execution metadata");
+	const component = new ToolExecutionComponent("codemode", "code-test", {
+		code: "// @options: { timeout: 1000 }\nconst values = await Promise.all(tasks);\ntext(values);",
+	}, { showImages: false }, definition, fakeUi as never, cwd);
+	component.markExecutionStarted();
+	component.setArgsComplete();
+	component.updateResult({ content: [], details: { calls: [
+		{ id: "1", name: "read", args: '{"path":"README.md"}', status: "running" },
+	] } } as never, true);
+	const pending = plain(component.render(width));
+	assert(pending.includes("○ Codemode") && pending.includes("○ read"), "codemode lost nested progress");
+	assert(!pending.includes("text(values)"), "collapsed codemode leaked the full script");
+	const result = {
+		content: [
+			{ type: "text", text: "Script completed\nWall time 0.3 seconds\nOutput:\n" },
+			{ type: "text", text: "==> text 1/2 <==\nfirst\n==> text 2/2 <==\nsecond\n<console_output>\nlog\n</console_output>" },
+		],
+		details: { calls: [
+			{ id: "0", name: "failed-first", args: "{}", status: "error", error: "denied" },
+			{ id: "1", name: "read", args: "{}", status: "ok", durationMs: 100 },
+			{ id: "2", name: "models.classify", args: "{}", status: "ok", cost: 0.002 },
+			{ id: "3", name: "last", args: "{}", status: "cancelled" },
+		], fullOutputPath: "/tmp/full-output.txt" }, durationMs: 1234,
+	};
+	const original = JSON.stringify(result);
+	component.updateResult(result as never, false);
+	const collapsed = plain(component.render(width));
+	assert(collapsed.includes("4 calls") && collapsed.includes("1 failed") && collapsed.includes("1 cancelled"), "codemode hid failed/cancelled calls");
+	assert(collapsed.includes("took 1.2s") && collapsed.includes("$0.0020"), "codemode lost time/cost");
+	assert(collapsed.includes("Full output: /tmp/full-output.txt"), "codemode lost its truncation path");
+	assert(!collapsed.includes("Script completed") && !collapsed.includes("Wall time"), "codemode leaked its wrapper header");
+	component.setExpanded(true);
+	const expanded = plain(component.render(width));
+	for (const text of ["text(values)", "failed-first", "denied", "==> text 1/2 <==", "==> text 2/2 <==", "<console_output>", "</console_output>"]) {
+		assert(expanded.includes(text), `expanded codemode lost ${text}`);
+	}
+	assert(JSON.stringify(result) === original, "codemode mutated the tool result");
+	for (const columns of [12, 40, 120]) {
+		assert(component.render(columns).every((line) => visibleWidth(line) <= columns), "codemode overflowed terminal width");
+	}
+	component.setExpanded(false);
+	component.updateResult({ isError: true, content: [
+		{ type: "text", text: "Script failed\nWall time 0.1 seconds\nOutput:\n" },
+		{ type: "text", text: "earlier output\nScript error:\nactual failure\nstack trace" },
+	], details: { calls: [] } } as never, false);
+	assert(plain(component.render(width)).includes("actual failure"), "codemode hid the real script error");
+	assert(!plain(component.render(width)).includes("stack trace"), "collapsed codemode showed the full error");
+	component.updateResult({ isError: true, content: [{ type: "text", text: "Invalid timeout" }] } as never, false);
+	assert(plain(component.render(width)).includes("Invalid timeout"), "codemode hid rejected input");
+	component.updateResult({ content: [{ type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=", mimeType: "image/png" }], details: { calls: [] } } as never, false);
+	assert(plain(component.render(width)).includes("1 image"), "codemode hid image-only output with images disabled");
+	const caps = getCapabilities();
+	try {
+		setCapabilities({ ...caps, images: null });
+		component.setShowImages(true);
+		assert(plain(component.render(width)).includes("1 image"), "codemode hid an image in a terminal without image support");
+		setCapabilities({ ...caps, images: "kitty" });
+		component.setShowImages(true);
+		assert((component as unknown as { imageComponents: Component[] }).imageComponents.length === 1, "codemode bypassed Pi's native image component");
+	} finally {
+		setCapabilities(caps);
+		component.setShowImages(false);
+	}
+	component.updateResult({ content: [], details: { calls: [] } } as never, false);
+	assert(plain(component.render(width)).includes("Codemode"), "empty codemode disappeared");
+	// Exercise the actual 1.11 sandbox's output contract without tools, providers or network.
+	const actual = await native.execute("format-contract", {
+		code: 'text("first"); text("second"); console.log("log"); return "third";',
+	}, undefined, undefined, undefined as never);
+	component.updateResult(actual as never, false);
+	component.setExpanded(true);
+	const actualOutput = plain(component.render(width));
+	assert(actualOutput.includes("==> text 1/3 <==") && actualOutput.includes("==> text 3/3 <=="), "real codemode text items lost their boundaries");
+	assert(actualOutput.includes("<console_output>\n") && actualOutput.includes("log"), "real codemode console output was lost");
+	const failed = await native.execute("error-contract", { code: 'text("before"); throw new Error("sandbox failure");' }, undefined, undefined, undefined as never);
+	component.setExpanded(false);
+	component.updateResult(failed as never, false);
+	assert(plain(component.render(width)).includes("sandbox failure"), "real codemode error was hidden");
+	console.log("OK  codemode: compact progress, real output boundaries, errors, images, metadata and width");
+}
+
+// Expanded code/output is bounded by visual rows; footer paths are never dropped by the cap.
+{
+	const dir = mkdtempSync(join(tmpdir(), "pi-cc-codemode-limit-"));
+	try {
+		mkdirSync(join(dir, ".pi"));
+		writeFileSync(join(dir, ".pi", "settings.json"), JSON.stringify({ expandedPreviewMaxLines: 4 }));
+		const native = createCodemodeToolDefinition();
+		const definition = { ...native, ...fakePi.resolveRenderers("codemode", native) };
+		const component = toolComponent("codemode", { code: "x".repeat(1000) }, {
+			content: [{ type: "text", text: `{"data":"${"y".repeat(1000)}"}` }],
+			details: { calls: [], fullOutputPath: "/tmp/a-long-output-filename.txt" },
+		}, definition as never, dir);
+		component.setExpanded(true);
+		const output = plain(component.render(30));
+		assert(output.includes("preview limit"), "codemode ignored the expanded visual-row cap");
+		assert(output.replace(/\s+/g, "").includes("/tmp/a-long-output-filename.txt"), "expanded codemode clipped its full-output path");
+		assert(output.split("\n").length < 20, "expanded long JSON filled the screen despite the configured cap");
+		component.setExpanded(false);
+		const short = component.render(30);
+		assert(short.every((line) => visibleWidth(line) <= 30), "collapsed long JSON overflowed its width");
+		component.updateResult({ content: [{ type: "text", text: "tab\t中文" }] } as never, false);
+		assert(!component.render(30).join("\n").includes("\t"), "codemode emitted terminal-positioning tabs");
+		console.log("OK  codemode limit: long JSON/code capped, full-output footer preserved");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+// Subagent tools and notifications retain their native presentation.
+{
+	const native = { renderCall: () => new Text("native call", 0, 0), renderResult: () => new Text("native result", 0, 0) };
+	for (const name of ["Agent", "subagent", "subagents_enable", "bg_wait", "subagent_supervisor", "contact_supervisor"]) {
+		assert(fakePi.resolveRenderers(name, native) === native, `${name} native renderers were replaced`);
+		assert(fakePi.resolveRenderers(name, undefined) === undefined, `${name} adapter was registered`);
+		assert(!fakePi.tools.has(name), `${name} executor was registered`);
+	}
+	assert(fakePi.messageRenderers.size === 0, "subagent notification adapter was registered");
+	console.log("OK  subagents: native renderers preserved, no tool or notification adapters");
+}
+
+// A resumed call may have no definition, in which case Pi skips component hooks.
+{
+	for (const name of ["tool_search", "missing_custom", "mcp__offline__lookup"]) {
+		const resolved = fakePi.resolveRenderers(name, undefined);
+		assert(resolved?.renderShell === "self", `${name} has no history renderer`);
+		const component = toolComponent(name, { query: "needle" }, {
+			content: [{ type: "text", text: "one\n \n two" }, { type: "text", text: "three\nfour\nfive" }],
+			details: { fullOutputPath: "/tmp/restored.txt" },
+		}, resolved as never);
+		const collapsed = plain(component.render(width));
+		assert(collapsed.includes("needle") && collapsed.includes("│  two") && collapsed.includes("+2 lines"), `${name} lost preview or indentation`);
+		assert(!collapsed.includes("four") && collapsed.includes("/tmp/restored.txt"), `${name} lost the collapsed output path`);
+		component.setExpanded(true);
+		assert(plain(component.render(width)).includes("│ five"), `${name} did not expand`);
+	}
+	console.log("OK  restored tools: search, missing custom and offline MCP results");
+}
+
+// PowerShell shares the shell presentation without activating a tool on this host.
+{
+	const native = createPowerShellToolDefinition(cwd);
+	const resolved = fakePi.resolveRenderers("powershell", native);
+	assert(!fakePi.tools.has("powershell") && native.execute === (resolved as typeof native).execute, "PowerShell execution changed");
+	const component = toolComponent("powershell", { command: "Get-Date", timeout: 5 }, {
+		content: [{ type: "text", text: "one\ntwo\nthree\nfour" }], durationMs: 1250,
+		details: { fullOutputError: "disk full" },
+	}, resolved as never);
+	const output = plain(component.render(width));
+	assert(output.includes("PowerShell PS> Get-Date (timeout 5s)") && output.includes("took 1.3s"), "PowerShell lost command or duration");
+	assert(output.includes("disk full") && !output.includes("four"), "shell hid the output-file failure");
+	for (const event of ["agent_end", "session_shutdown"]) {
+		const state: Record<string, unknown> = {};
+		const context = { cwd, isPartial: true, executionStarted: true, state, invalidate() {} };
+		resolved!.renderCall!({}, theme, context as never);
+		const live = resolved!.renderResult!({ content: [{ type: "text", text: "one\ntwo" }, { type: "text", text: "three\n\nfour\n" }], details: {} },
+			{ expanded: false, isPartial: true }, theme, context as never);
+		assert(plain(live.render(width)).includes("│ two\n│ three\n│ four") && state.interval, "live shell tail or timer missing");
+		for (const handler of fakePi.events.get(event) ?? []) await handler({}, { hasUI: false });
+		assert(!state.interval, `${event} leaked the shell timer`);
+	}
+	console.log("OK  PowerShell: native executor, live tail, duration, save errors and timer cleanup");
+}
+
+{
+	const dir = mkdtempSync(join(tmpdir(), "pi-cc-rows-"));
+	try {
+		mkdirSync(join(dir, ".pi"));
+		writeFileSync(join(dir, ".pi", "settings.json"), JSON.stringify({ expandedPreviewMaxLines: 3 }));
+		for (const name of ["read", "bash", "write", "edit", "custom"]) {
+			const definition = fakePi.tools.get(name) ?? fakePi.resolveRenderers(name, undefined);
+			const text = "中文abc".repeat(20_000);
+			const diff = name === "write" || name === "edit";
+			const component = toolComponent(name, {}, {
+				content: [{ type: "text", text }], details: diff ? { diff: "+" + text } : { fullOutputPath: "/tmp/out" },
+			}, definition as never, dir);
+			component.setExpanded(true);
+			const lines = component.render(40);
+			assert(lines.filter((line) => line.includes("中文")).length === 3 && plain(lines).includes("preview limit"), `${name} did not bound visual rows`);
+			assert(lines.every((line) => visibleWidth(line) <= 40), `${name} exceeded the available width`);
+			assert(diff || plain(lines).includes("/tmp/out"), `${name} clipped the output path`);
+			assert(component.render(40) === lines, `${name} rebuilt unchanged lines`);
+		}
+		console.log("OK  expanded output: bounded long lines, footer, narrow width and redraw cache");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 // Successful results show a width-bounded 3-line head preview in collapsed mode;
 // Ctrl+O still expands the full result.
 {
@@ -224,6 +599,23 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	console.log("OK  bash renderer: live 3-line tail + elapsed/took timing");
 }
 
+// Pi 1.11 records execution time on final results, including resumed history.
+{
+	for (const started of [false, true]) {
+		const component = new ToolExecutionComponent(
+			"bash", `recorded-duration-${started}`, { command: "echo done" },
+			{ showImages: false }, fakePi.tools.get("bash") as never, fakeUi as never, cwd,
+		);
+		if (started) component.markExecutionStarted();
+		component.setArgsComplete();
+		component.updateResult({ content: [{ type: "text", text: "done" }], durationMs: 1234 } as never, false);
+		assert(plain(component.render(width)).includes("took 1.2s"), "bash ignored recorded duration");
+	}
+	const empty = toolComponent("bash", { command: "true" }, { content: [], durationMs: 0 });
+	assert(plain(empty.render(width)).includes("took 0.0s"), "empty bash output lost recorded duration");
+	console.log("OK  bash duration: recorded time wins for live, history and empty results");
+}
+
 // Result text is untrusted terminal input. Check raw rendered bytes (not just
 // visible text), across streaming, completed, expanded, error and generic paths.
 {
@@ -262,9 +654,29 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 			assert(JSON.stringify(result) === original, `${name}: rendering mutated original result`);
 		}
 	}
+	const nativeCode = createCodemodeToolDefinition();
+	const codeDefinition = { ...nativeCode, ...fakePi.resolveRenderers("codemode", nativeCode) };
+	const codeResult = {
+		content: [{ type: "text", text }],
+		details: { calls: [{ id: "safe", name: `read${controls.join("")}`, args: `${"x".repeat(65)}${text}`, status: "error", error: text }] },
+		isError: true,
+	};
+	const code = toolComponent("codemode", { code: `${"x".repeat(65)}${text}` }, codeResult, codeDefinition as never);
+	for (const partial of [true, false]) {
+		code.updateResult(codeResult as never, partial);
+		for (const expanded of [false, true]) {
+			code.setExpanded(expanded);
+			for (const renderWidth of [12, 60, 120]) {
+				const output = code.render(renderWidth).join("\n");
+				const withoutStyles = output.replace(/\x1b\[[0-9;:]*m/g, "");
+				assert(!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(withoutStyles), "codemode leaked terminal controls");
+				assert(!withoutStyles.includes("hidden-"), "codemode leaked terminal string payloads");
+			}
+		}
+	}
 	// Generic progress clipping must not split a safe SGR sequence into an
 	// unfinished escape (the old character-count clipping cut inside this one).
-	const generic = toolComponent("mcp__demo__safe", {}, { content: [] }, cases[2][2]);
+	const generic = toolComponent("mcp__demo__safe", {}, { content: [] }, cases.find(([name]) => name === "mcp__demo__safe")![2]);
 	generic.updateResult({ content: [{ type: "text", text: `${"x".repeat(115)}\x1b[38;2;12;34;56mcolored suffix\x1b[0m` }] } as never, true);
 	const progress = generic.render(200).join("\n");
 	assert(progress.includes("\x1b[38;2;12;34;56m"), "generic progress clipping split a result style");
@@ -447,42 +859,45 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	mkdirSync(join(transparentCwd, ".pi"));
 	writeFileSync(join(transparentCwd, ".pi", "settings.json"), JSON.stringify({ toolBackground: "transparent" }));
 	try {
-		let callRendered = false;
-		let resultRendered = false;
-		const agentDefinition: ToolDefinition = {
-			name: "Agent",
-			label: "Agent",
-			description: "test",
-			parameters: {},
-			renderCall() {
-				callRendered = true;
-				return new Text("Native Agent call", 0, 0);
-			},
-			renderResult() {
-				resultRendered = true;
-				return new Text("Native Agent result", 0, 0);
-			},
-		};
-		const agent = new ToolExecutionComponent(
-			"Agent",
-			"test-Agent",
-			{ subagent_type: "Explore", description: "scan API", prompt: "Inspect the API" },
-			{ showImages: false },
-			agentDefinition as never,
-			fakeUi as never,
-			transparentCwd,
-		);
-		agent.markExecutionStarted();
-		agent.updateResult({ content: [{ type: "text", text: "full agent result" }] } as never, false);
-		const agentLines = ensureArray(agent.render(width));
-		const rendered = plain(agentLines);
+		for (const name of ["Agent", "subagent"]) {
+			let callRendered = false;
+			let resultRendered = false;
+			const agentDefinition: ToolDefinition = {
+				name: name,
+				label: name,
+				description: "test",
+				parameters: {},
+				renderCall() {
+					callRendered = true;
+					return new Text(`Native ${name} call`, 0, 0);
+				},
+				renderResult() {
+					resultRendered = true;
+					return new Text(`Native ${name} result`, 0, 0);
+				},
+			};
+			const agent = new ToolExecutionComponent(
+				name,
+				`test-${name}`,
+				{ subagent_type: "Explore", description: "scan API", prompt: "Inspect the API" },
+				{ showImages: false },
+				agentDefinition as never,
+				fakeUi as never,
+				transparentCwd,
+			);
+			agent.markExecutionStarted();
+			agent.updateResult({ content: [{ type: "text", text: "full agent result" }] } as never, false);
+			const agentLines = ensureArray(agent.render(width));
+			const rendered = plain(agentLines);
 
-		assert((agent as unknown as { getRenderShell(): string }).getRenderShell() === "default", "Agent shell was overridden");
-		assert(agentLines.some((line) => line.includes(theme.getBgAnsi("toolSuccessBg"))), "Agent background was missing");
-		assert(callRendered && resultRendered, "Agent native renderers were not used");
-		assert(rendered.includes("Native Agent call"), `Agent native call missing: ${rendered}`);
-		assert(rendered.includes("Native Agent result"), `Agent native result missing: ${rendered}`);
-		assert(!rendered.includes("full agent result"), "Agent fell back to generic text output");
+			assert((agent as unknown as { getRenderShell(): string }).getRenderShell() === "default", "Agent shell was overridden");
+			assert(agentLines.some((line) => line.includes(theme.getBgAnsi("toolSuccessBg"))), "Agent background was missing");
+			assert(callRendered && resultRendered, "Agent native renderers were not used");
+			assert(rendered.includes(`Native ${name} call`), `Agent native call missing: ${rendered}`);
+			assert(rendered.includes(`Native ${name} result`), `Agent native result missing: ${rendered}`);
+			assert(!rendered.includes("full agent result"), "Agent fell back to generic text output");
+
+		}
 
 		const customDefinition: ToolDefinition = {
 			name: "custom",
@@ -506,7 +921,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		const customLines = ensureArray(custom.render(width));
 		assert((custom as unknown as { getRenderShell(): string }).getRenderShell() === "self", "non-Agent shell kept its background");
 		assert(!customLines.some((line) => line.includes(theme.getBgAnsi("toolSuccessBg"))), "non-Agent background was present");
-		console.log("OK  Agent renderer: only subagent output keeps the native background");
+		console.log("OK  Agent/subagent renderers: native calls, results and backgrounds preserved");
 	} finally {
 		rmSync(transparentCwd, { recursive: true, force: true });
 	}
@@ -851,7 +1266,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	const previousRenderer = process.env.PI_CC_TOOLS_DIFF_RENDERER;
 	process.env.PI_CC_TOOLS_DIFF_RENDERER = "plain";
 	try {
-		const path = "sample.txt";
+		const path = "@sample　file.txt";
 		writeFileSync(join(tempDirectory, path), "alpha\nold\nomega\n");
 
 		const writeDefinition = fakePi.tools.get("write");
@@ -866,6 +1281,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		);
 		const writeComponent = toolComponent("write", writeArgs, writeResult, writeDefinition);
 		const writeOutput = plain(ensureArray(writeComponent.render(width)));
+		assert(writeOutput.includes(path), "write changed a literal @ or Unicode space");
 		assert(writeOutput.includes("+1 -1"), `write replacement summary was wrong: ${writeOutput}`);
 		assert(writeOutput.includes("-2 old") && writeOutput.includes("+2 new"), `write diff content missing: ${writeOutput}`);
 		const restoredWriteResult = JSON.parse(JSON.stringify(writeResult)) as Record<string, unknown>;
@@ -909,6 +1325,8 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		process.env.PI_CC_TOOLS_DIFF_RENDERER = "delta";
 
 		const path = "delta-sample.txt";
+		mkdirSync(join(tempDirectory, ".pi"));
+		writeFileSync(join(tempDirectory, ".pi", "settings.json"), JSON.stringify({ diffTheme: "catppuccin-macchiato" }));
 		writeFileSync(join(tempDirectory, path), "old\n");
 		const writeDefinition = fakePi.tools.get("write");
 		assert(writeDefinition?.execute, "missing write execute override");
@@ -922,8 +1340,8 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		);
 		const writeComponent = toolComponent("write", writeArgs, writeResult, writeDefinition);
 		const writeOutput = plain(ensureArray(writeComponent.render(width)));
-		const deltaArgs = readFileSync(`${deltaPath}.args`, "utf8");
 		assert(writeOutput.includes("DELTA RENDERED"), `delta output missing: ${writeOutput}`);
+		const deltaArgs = readFileSync(`${deltaPath}.args`, "utf8");
 		assert(writeOutput.includes("+1 -1"), `delta summary missing: ${writeOutput}`);
 		assert(deltaArgs.includes("--no-gitconfig"), `delta did not ignore verbose user config: ${deltaArgs}`);
 		assert(deltaArgs.includes("--file-style=omit"), `delta did not omit file header: ${deltaArgs}`);
@@ -1129,6 +1547,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	const expansionHost = {
 		toolOutputExpanded: false,
 		loadedResourcesContainer: new Container(),
+		pendingMessagesContainer: new Container(),
 		chatContainer: { children: [current] },
 		showStatus() {},
 	};
@@ -1160,4 +1579,46 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 }
 
 
+// Expanded thinking must reuse recolored rows on unchanged terminal redraws.
+{
+	const component = new AssistantMessageComponent({
+		role: "assistant", content: [{ type: "thinking", thinking: "cached thought\n".repeat(1000) }],
+	} as never, false);
+	(component as unknown as { setExpanded(expanded: boolean): void }).setExpanded(true);
+	const region = (component as unknown as { contentContainer: Container }).contentContainer.children.find((child) => "onMouse" in child) as unknown as { child: Component };
+	assert(region, "expanded thinking region was missing");
+	const first = region.child.render(width);
+	assert(region.child.render(width) === first, "expanded thinking recolored unchanged rows on every redraw");
+	const narrow = region.child.render(20);
+	assert(narrow !== first && narrow.every((line) => visibleWidth(line) <= 20), "thinking cache ignored viewport width");
+	region.child.invalidate();
+	const refreshed = region.child.render(20);
+	assert(refreshed !== narrow && plain(refreshed) === plain(narrow), "thinking invalidation did not rebuild the cache");
+	console.log("OK  thinking cache: expanded rows reused, width and invalidation rebuild");
+}
+
+// Theme switches must update local previews without changing native theme tokens.
+{
+	const context = {
+		hasUI: true, cwd,
+		ui: { get theme() { return theme; }, setWorkingIndicator() {}, setWorkingMessage() {}, setWorkingVisible() {} },
+	};
+	try {
+		for (const handler of fakePi.events.get("before_agent_start") ?? []) await handler({ prompt: "theme check" }, context);
+		const message = { role: "assistant", timestamp: 9999, provider: "test", model: "test", content: [{ type: "thinking", thinking: "theme-aware thought" }], stopReason: "stop" };
+		const component = new AssistantMessageComponent(message as never, true);
+		initTheme("light", false);
+		const lightThinking = theme.getFgAnsi("thinkingText");
+		component.invalidate();
+		assert(ensureArray(component.render(width)).join("\n").includes(theme.fg("borderMuted", "│")), "thinking used a stale theme after switching");
+		(component as unknown as { setExpanded(expanded: boolean): void }).setExpanded(true);
+		const expected = theme.getColorMode() === "truecolor" ? "\x1b[38;2;165;173;203m" : "\x1b[38;5;146m";
+		assert(ensureArray(component.render(width)).join("\n").includes(expected), "expanded thinking lost its local color after switching themes");
+		assert(theme.getFgAnsi("thinkingText") === lightThinking, "thinking modified the light theme");
+	} finally {
+		initTheme("dark", false);
+	}
+	console.log("OK  thinking theme: local color follows switches without host mutation");
+}
+assert(theme.getFgAnsi("thinkingText") === nativeThinkingColor, "extension mutated the host thinking color");
 console.log("\nAll minimal-renderer checks passed.");

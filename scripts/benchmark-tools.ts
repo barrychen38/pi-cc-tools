@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -6,16 +6,18 @@ import { performance } from "node:perf_hooks";
 import {
 	AssistantMessageComponent,
 	ToolExecutionComponent,
-	createBashTool,
-	createEditTool,
-	createFindTool,
-	createGrepTool,
-	createLsTool,
-	createReadTool,
-	createWriteTool,
+	createBashToolDefinition,
+	createEditToolDefinition,
+	createFindToolDefinition,
+	createGrepToolDefinition,
+	createLsToolDefinition,
+	createReadToolDefinition,
+	createWriteToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import type { ToolRenderers, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
 import { Container } from "@earendil-works/pi-tui";
-import { initTheme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
+import { createCodemodeToolDefinition } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/tool.js";
+import { initTheme, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 
 type Mode = "baseline" | "minimal";
 type ToolDefinition = {
@@ -101,6 +103,8 @@ function buildWorkspace(): string {
 	mkdirSync(join(root, "src"), { recursive: true });
 	mkdirSync(join(root, "docs"), { recursive: true });
 	mkdirSync(join(root, "tests"), { recursive: true });
+	mkdirSync(join(root, ".pi"));
+	writeFileSync(join(root, ".pi", "settings.json"), JSON.stringify({ diffRenderer: "plain", expandedPreviewMaxLines: 200 }));
 
 	for (let i = 0; i < 24; i++) {
 		writeFileSync(join(root, "src", `module-${i}.ts`), makeTsFile(i));
@@ -147,6 +151,18 @@ function makeDocFile(index: number): string {
 }
 
 class FakePi {
+	renderers: ToolRendererResolver[] = [];
+
+	registerToolRenderer(resolver: ToolRendererResolver): void {
+		this.renderers.push(resolver);
+	}
+
+	resolveRenderers(name: string, base: ToolRenderers): ToolRenderers | undefined {
+		const resolve = (index: number): ToolRenderers | undefined => this.renderers[index]
+			? this.renderers[index](name, () => resolve(index + 1)) : base;
+		return resolve(0);
+	}
+
 	tools = new Map<string, ToolDefinition>();
 	events = new Map<string, Array<(...args: any[]) => any>>();
 	commands = new Map<string, any>();
@@ -181,19 +197,28 @@ class FakePi {
 async function loadToolDefinitions(cwd: string, benchMode: Mode): Promise<Map<string, ToolDefinition>> {
 	if (benchMode === "baseline") {
 		return new Map<string, ToolDefinition>([
-			["read", createReadTool(cwd)],
-			["bash", createBashTool(cwd)],
-			["grep", createGrepTool(cwd)],
-			["find", createFindTool(cwd)],
-			["ls", createLsTool(cwd)],
-			["write", createWriteTool(cwd)],
-			["edit", createEditTool(cwd)],
+			["read", createReadToolDefinition(cwd)],
+			["bash", createBashToolDefinition(cwd)],
+			["grep", createGrepToolDefinition(cwd)],
+			["find", createFindToolDefinition(cwd)],
+			["ls", createLsToolDefinition(cwd)],
+			["write", createWriteToolDefinition(cwd)],
+			["edit", createEditToolDefinition(cwd)],
+			["codemode", createCodemodeToolDefinition()],
 		]);
 	}
 
 	const pi = new FakePi();
 	const extension = await import("../extensions/index.ts");
 	extension.default(pi as any);
+	for (const handler of pi.events.get("agent_start") ?? []) {
+		await handler({}, {
+			hasUI: true,
+			ui: { get theme() { return theme; }, setWorkingIndicator() {}, setWorkingMessage() {}, setWorkingVisible() {} },
+		});
+	}
+	const native = createCodemodeToolDefinition();
+	pi.tools.set("codemode", { ...native, ...pi.resolveRenderers("codemode", native) });
 	return pi.tools;
 }
 
@@ -255,6 +280,8 @@ function makeToolScenario(cwd: string, index: number): ToolScenario {
 	const filePath = join(cwd, "src", `module-${index % 24}.ts`);
 	const docPath = join(cwd, "docs", `guide-${index % 24}.md`);
 	const diff = makeDiff(index, 10 + (index % 5));
+	const diffText = diff.lines.map((line) => `${line.type === "add" ? "+" : line.type === "del" ? "-" : " "}${line.newNum ?? line.oldNum ?? ""} ${line.content}`).join("\n");
+	const diffSummary = { added: diff.added, removed: diff.removed, newFile: false };
 
 	switch (selector) {
 		case 0:
@@ -297,7 +324,7 @@ function makeToolScenario(cwd: string, index: number): ToolScenario {
 				args: { path: filePath, content: makeTsFile((index + 1) % 24) },
 				result: {
 					content: [{ type: "text", text: `Successfully wrote ${900 + index} bytes to ${filePath}` }],
-					details: { _type: "diff", summary: `+${diff.added} -${diff.removed}`, diff, language: "typescript" },
+					details: { diff: diffText, piCcTools: { diffSummary } },
 				},
 			};
 		default:
@@ -313,13 +340,9 @@ function makeToolScenario(cwd: string, index: number): ToolScenario {
 				result: {
 					content: [{ type: "text", text: `Successfully replaced 2 block(s) in ${filePath}.` }],
 					details: {
-						_type: "multiEditInfo",
-						summary: `+${diff.added} -${diff.removed}`,
-						editCount: 2,
-						diffLineCount: diff.lines.length,
-						hunks: 3,
-						totalAdded: diff.added,
-						totalRemoved: diff.removed,
+						diff: diffText,
+						firstChangedLine: 1,
+						piCcTools: { diffSummary },
 					},
 				},
 			};
@@ -354,14 +377,41 @@ async function buildToolTree(toolDefinitions: Map<string, ToolDefinition>, cwd: 
 	return { root, tail };
 }
 
-function buildAssistantTree(count: number): { root: Container; tail: any } {
+function buildAssistantTree(count: number, expanded = false): { root: Container; tail: any } {
 	const root = new Container();
 	let tail: any = null;
 	for (let i = 0; i < count; i++) {
 		const component = new AssistantMessageComponent(makeAssistantMessage(i) as any, false);
+		if (expanded) component.setHideThinkingBlock(false);
 		root.addChild(component);
 		tail = component;
 	}
+	return { root, tail };
+}
+
+function buildCodemodeTree(toolDefinitions: Map<string, ToolDefinition>, cwd: string, expanded: boolean): { root: Container; tail: ToolExecutionComponent } {
+	const root = new Container();
+	const definition = toolDefinitions.get("codemode");
+	const tail = new ToolExecutionComponent("codemode", "code-bench", { code: 'text("result");' },
+		{ showImages: false }, definition as never, { requestRender() {} } as never, cwd);
+	tail.setArgsComplete();
+	tail.updateResult({
+		content: [{ type: "text", text: `{"data":"${"x".repeat(100_000)}"}` }],
+		details: { calls: Array.from({ length: 1000 }, (_, index) => ({ id: String(index), name: "read", args: "{}", status: "ok", durationMs: 10 })) },
+	} as never, false);
+	tail.setExpanded(expanded);
+	root.addChild(tail);
+	return { root, tail };
+}
+
+function buildOutputTree(tools: Map<string, ToolDefinition>, cwd: string, texts: string[], expanded: boolean) {
+	const root = new Container();
+	const tail = new ToolExecutionComponent("read", "output-bench", { path: "large.txt" },
+		{ showImages: false }, tools.get("read") as never, { requestRender() {} } as never, cwd);
+	tail.setArgsComplete();
+	tail.setExpanded(expanded);
+	tail.updateResult({ content: texts.map((text) => ({ type: "text", text })) } as never, false);
+	root.addChild(tail);
 	return { root, tail };
 }
 
@@ -423,26 +473,36 @@ async function runExecuteBench(toolDefinitions: Map<string, ToolDefinition>, cwd
 
 async function main() {
 	const cwd = buildWorkspace();
-	const toolDefinitions = await loadToolDefinitions(cwd, mode);
-	const executeBench = await runExecuteBench(toolDefinitions, cwd);
+	try {
+		const toolDefinitions = await loadToolDefinitions(cwd, mode);
+		const executeBench = await runExecuteBench(toolDefinitions, cwd);
 
-	const cases = [
-		await runCase("assistant-history-120", async () => buildAssistantTree(120)),
-		await runCase("tool-history-120", async () => buildToolTree(toolDefinitions, cwd, 120)),
-		await runCase("tool-history-240", async () => buildToolTree(toolDefinitions, cwd, 240)),
-	];
+		const cases = [
+			await runCase("assistant-history-120", async () => buildAssistantTree(120)),
+			await runCase("assistant-expanded-120", async () => buildAssistantTree(120, true)),
+			await runCase("codemode-large-collapsed", async () => buildCodemodeTree(toolDefinitions, cwd, false)),
+			await runCase("codemode-large-expanded", async () => buildCodemodeTree(toolDefinitions, cwd, true)),
+			await runCase("output-20000-lines", async () => buildOutputTree(toolDefinitions, cwd, ["entry\n".repeat(20_000)], false)),
+			await runCase("output-100k-expanded", async () => buildOutputTree(toolDefinitions, cwd, ["x".repeat(100_000)], true)),
+			await runCase("output-2000-blocks", async () => buildOutputTree(toolDefinitions, cwd, Array(2000).fill("entry"), true)),
+			await runCase("tool-history-120", async () => buildToolTree(toolDefinitions, cwd, 120)),
+			await runCase("tool-history-240", async () => buildToolTree(toolDefinitions, cwd, 240)),
+		];
 
-	const output = {
-		mode,
-		width,
-		warmRepeats,
-		tailRepeats,
-		executeBench,
-		cases,
-		heapUsedMb: Number((process.memoryUsage().heapUsed / 1024 / 1024).toFixed(2)),
-	};
+		const output = {
+			mode,
+			width,
+			warmRepeats,
+			tailRepeats,
+			executeBench,
+			cases,
+			heapUsedMb: Number((process.memoryUsage().heapUsed / 1024 / 1024).toFixed(2)),
+		};
 
-	console.log(JSON.stringify(output, null, 2));
+		console.log(JSON.stringify(output, null, 2));
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
 }
 
 main().catch((error) => {
