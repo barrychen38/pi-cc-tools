@@ -2,8 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- Compact PowerShell output and restored-session previews for tools without a renderer, including offline MCP and tool search. Existing custom renderers retain priority.
+- Compact codemode presentation using Pi's public renderer API, with one collapsed script row, three nested-call/output preview rows, failure/cancellation counts, model costs, native image handling, and full-output paths. Expanded code and output obey the configured visual-row limit.
+- Regression coverage for Pi 1.11.0, including real sandbox text/console output and script errors, recorded Bash durations, narrow terminals, long JSON, terminal-control safety, and theme changes.
+
 ### Fixed
 
+- Handle Pi 1.11 read image warnings, read-only TUI rows and custom agent-start events. Preserve output paths and save errors, and clear live shell timers on agent end or session shutdown.
+- Bound expanded text and diffs by visual rows. Avoid splitting every hidden preview line, rescanning accumulated text blocks and building unused delta patches in plain mode.
+- Preserve complete native tool definitions and pass execution context through all built-in proxies, including prompt guidance, structured results, Bash session/model environment, and model-specific image limits.
+- Keep hidden-image counts visible in built-in and generic previews, including partial/error results, without duplicating inline images.
+- Apply the configured expanded preview limit to write/edit diffs, delta output, errors, and fallback text. Expansion hints follow configured keybindings.
+- Expanded thinking reuses recolored rows on unchanged redraws. Codemode stops expanded layout at the visual-row cap instead of wrapping all hidden output.
+- Recognize the actual `subagent` tool name as well as legacy `Agent` when retaining status backgrounds; both retain their native renderers without an output adapter.
+- Thinking keeps its local Macchiato color on Pi 1.11.0 without modifying private host-theme fields.
+- Completed Bash results use recorded execution time, including resumed sessions and empty output.
 - Shared thinking state and theme across fresh extension module loads so `/reload` no longer disconnects live thinking events from the installed renderer, prematurely shows `Thought`, or loses previews and timing.
 - Added Pi 0.86 compatibility for wrapped thinking components so hidden thinking labels remain flush-left.
 - Preserved Pi's built-in tool metadata when applying compact renderers, including constrained sampling, argument preparation, execution mode, and prompt guidance.
@@ -15,7 +30,7 @@
 - Thinking labels remain `Thinking` during and after streaming. Thinking duration is no longer measured, persisted, or displayed; tool execution timing is unchanged.
 - Thinking previews now wrap before taking the latest 3 visual lines, use tool-matching gray connectors, and retain a completed first-three-line preview with hidden-line count. Native click and `Ctrl+O` expansion are supported; streaming flags pass through component wrappers.
 - Referenced `$skill` instructions now use Pi's transcript-aware structured system-prompt sections, preserving prompt-cache prefixes on Pi 0.86 while retaining a fallback for older Pi versions.
-- Development and lockfile verification now target Pi 0.86.0.
+- Development dependencies and lockfile verification now target Pi and Pi TUI 1.11.0. Codemode text-item and console boundaries remain intact; tool execution and result contracts are unchanged.
 - `Agent` / subagent output now keeps its native status background in transparent/outline modes while all other tool shells remain transparent.
 - Restored Pi's native one-line gap between transcript output and the input editor.
 - Collapsed successful results now show the first 3 non-empty, width-bounded output lines in muted gray with a dim `… +N lines (ctrl+o to expand)` hint instead of a bare line count; applies to built-in and MCP/custom tools alike.
