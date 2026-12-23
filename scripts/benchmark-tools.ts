@@ -194,18 +194,19 @@ class FakePi {
 	}
 }
 
-async function loadToolDefinitions(cwd: string, benchMode: Mode): Promise<Map<string, ToolDefinition>> {
+async function loadToolDefinitions(cwd: string, benchMode: Mode): Promise<{ tools: Map<string, ToolDefinition>; pi?: FakePi }> {
+	const natives = new Map<string, ToolDefinition>([
+		["read", createReadToolDefinition(cwd)],
+		["bash", createBashToolDefinition(cwd)],
+		["grep", createGrepToolDefinition(cwd)],
+		["find", createFindToolDefinition(cwd)],
+		["ls", createLsToolDefinition(cwd)],
+		["write", createWriteToolDefinition(cwd)],
+		["edit", createEditToolDefinition(cwd)],
+		["codemode", createCodemodeToolDefinition()],
+	]);
 	if (benchMode === "baseline") {
-		return new Map<string, ToolDefinition>([
-			["read", createReadToolDefinition(cwd)],
-			["bash", createBashToolDefinition(cwd)],
-			["grep", createGrepToolDefinition(cwd)],
-			["find", createFindToolDefinition(cwd)],
-			["ls", createLsToolDefinition(cwd)],
-			["write", createWriteToolDefinition(cwd)],
-			["edit", createEditToolDefinition(cwd)],
-			["codemode", createCodemodeToolDefinition()],
-		]);
+		return { tools: natives };
 	}
 
 	const pi = new FakePi();
@@ -214,12 +215,15 @@ async function loadToolDefinitions(cwd: string, benchMode: Mode): Promise<Map<st
 	for (const handler of pi.events.get("agent_start") ?? []) {
 		await handler({}, {
 			hasUI: true,
+			cwd,
 			ui: { get theme() { return theme; }, setWorkingIndicator() {}, setWorkingMessage() {}, setWorkingVisible() {} },
 		});
 	}
-	const native = createCodemodeToolDefinition();
-	pi.tools.set("codemode", { ...native, ...pi.resolveRenderers("codemode", native) });
-	return pi.tools;
+	const resolved = new Map<string, ToolDefinition>();
+	for (const [name, native] of natives) {
+		resolved.set(name, { ...native, ...pi.resolveRenderers(name, native as ToolRenderers) });
+	}
+	return { tools: resolved, pi };
 }
 
 function sampleParagraph(seed: number): string {
@@ -436,10 +440,21 @@ async function runCase(name: string, builder: () => Promise<{ root: Container; t
 	};
 }
 
-async function runExecuteBench(toolDefinitions: Map<string, ToolDefinition>, cwd: string) {
+async function runExecuteBench(toolDefinitions: Map<string, ToolDefinition>, cwd: string, pi?: FakePi) {
 	const writeTool = toolDefinitions.get("write");
 	const editTool = toolDefinitions.get("edit");
 	if (!writeTool?.execute || !editTool?.execute) return null;
+
+	const runWithHooks = async (name: string, toolCallId: string, args: Record<string, any>, tool: ToolDefinition) => {
+		const ctx = { cwd } as any;
+		for (const handler of pi?.events.get("tool_call") ?? []) {
+			await handler({ type: "tool_call", toolName: name, toolCallId, input: args }, ctx);
+		}
+		const result = await tool.execute?.(toolCallId, args, undefined, undefined, ctx);
+		for (const handler of pi?.events.get("tool_result") ?? []) {
+			await handler({ type: "tool_result", toolName: name, toolCallId, input: args, content: result.content, details: result.details, isError: false }, ctx);
+		}
+	};
 
 	const writeFile = join(cwd, "src", "exec-bench-write.ts");
 	const editFile = join(cwd, "src", "exec-bench-edit.ts");
@@ -448,13 +463,14 @@ async function runExecuteBench(toolDefinitions: Map<string, ToolDefinition>, cwd
 
 	const writeAvgMs = await averageMsAsync(8, async () => {
 		const next = makeTsFile(600 + Math.floor(Math.random() * 20));
-		await writeTool.execute?.("exec-write", { path: writeFile, content: next }, undefined, undefined, { cwd } as any);
+		await runWithHooks("write", "exec-write", { path: writeFile, content: next }, writeTool);
 	});
 
-	const editAvgMs = await averageMsAsync(6, async ( ) => {
+	const editAvgMs = await averageMsAsync(6, async () => {
 		const iteration = Math.floor(Math.random() * 1000);
 		writeFileSync(editFile, makeTsFile(700 + iteration));
-		await editTool.execute?.(
+		await runWithHooks(
+			"edit",
 			`exec-edit-${iteration}`,
 			{
 				path: editFile,
@@ -462,20 +478,60 @@ async function runExecuteBench(toolDefinitions: Map<string, ToolDefinition>, cwd
 					{ oldText: "const parts = input.split(\":\");", newText: "const parts = input.trim().split(\":\");" },
 				],
 			},
-			undefined,
-			undefined,
-			{ cwd } as any,
+			editTool,
 		);
 	});
 
 	return { writeAvgMs, editAvgMs };
 }
 
+async function runStreamingBench(toolDefinitions: Map<string, ToolDefinition>, cwd: string, pi?: FakePi) {
+	// 1. Streaming Chinese thinking (20KB across 100 frames)
+	const thinkingMsg: any = {
+		role: "assistant", provider: "bench", model: "bench", timestamp: Date.now(),
+		content: [{ type: "thinking", thinking: "" }],
+	};
+	for (const handler of pi?.events.get("message_update") ?? []) {
+		await handler({ message: thinkingMsg, assistantMessageEvent: { type: "thinking_start" } }, {});
+	}
+	const thinkingComp = new AssistantMessageComponent(undefined, true);
+	const fullThinking = Array.from({ length: 400 }, (_, i) => `第${i}步：分析插件在长思考流式输出、高频工具更新与中文宽字符折行场景下的渲染性能瓶颈与内存占用。`).join(" ");
+	const step = Math.ceil(fullThinking.length / 100);
+	const t0 = nowMs();
+	for (let i = 1; i <= 100; i++) {
+		thinkingMsg.content[0].thinking = fullThinking.slice(0, i * step);
+		thinkingComp.updateContent(thinkingMsg, true);
+		thinkingComp.render(width);
+	}
+	const thinkingStream100FramesMs = nowMs() - t0;
+	for (const handler of pi?.events.get("message_end") ?? []) {
+		await handler({ message: thinkingMsg }, {});
+	}
+
+	// 2. Live ANSI bash updates (60 ticks growing to ~376KB)
+	const bashTool = toolDefinitions.get("bash");
+	const bashComp = new ToolExecutionComponent("bash", "bench-bash-live", { command: "npm test" }, { showImages: false }, bashTool as any, { requestRender() {} } as any, cwd);
+	bashComp.markExecutionStarted();
+	bashComp.setArgsComplete();
+	let bashOut = "";
+	const b0 = nowMs();
+	for (let i = 0; i < 60; i++) {
+		bashOut += Array.from({ length: 100 }, (_, j) => `\x1b[32mPASS\x1b[39m [${i}:${j}] \x1b[90mrunning test suite check item\x1b[39m\n`).join("");
+		bashComp.updateResult({ content: [{ type: "text", text: bashOut }] } as any, true);
+		bashComp.render(width);
+	}
+	bashComp.updateResult({ content: [{ type: "text", text: bashOut }], durationMs: 6000 } as any, false);
+	const bashLiveAnsi60TicksMs = nowMs() - b0;
+
+	return { thinkingStream100FramesMs, bashLiveAnsi60TicksMs };
+}
+
 async function main() {
 	const cwd = buildWorkspace();
 	try {
-		const toolDefinitions = await loadToolDefinitions(cwd, mode);
-		const executeBench = await runExecuteBench(toolDefinitions, cwd);
+		const { tools: toolDefinitions, pi } = await loadToolDefinitions(cwd, mode);
+		const executeBench = await runExecuteBench(toolDefinitions, cwd, pi);
+		const streamingBench = await runStreamingBench(toolDefinitions, cwd, pi);
 
 		const cases = [
 			await runCase("assistant-history-120", async () => buildAssistantTree(120)),
@@ -495,6 +551,7 @@ async function main() {
 			warmRepeats,
 			tailRepeats,
 			executeBench,
+			streamingBench,
 			cases,
 			heapUsedMb: Number((process.memoryUsage().heapUsed / 1024 / 1024).toFixed(2)),
 		};

@@ -1,23 +1,23 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-	AssistantMessageComponent, InteractiveMode, ToolExecutionComponent,
+	AssistantMessageComponent, InteractiveMode, Theme, ToolExecutionComponent,
 	createReadToolDefinition, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition,
 	createWriteToolDefinition, createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
-	CombinedAutocompleteProvider,
+	Editor,
 	getCapabilities,
 	getKeybindings,
 	setKeybindings,
 	KeybindingsManager,
 	setCapabilities,
+	stripTerminalSequences,
 	Container,
 	Text,
 	visibleWidth,
-	type AutocompleteProvider,
 	type Component,
 } from "@earendil-works/pi-tui";
 import { initTheme, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
@@ -126,11 +126,73 @@ function assertTextStartsAtColumnZero(lines: string[], text: string): void {
 	);
 }
 
+function nativeBuiltIn(name: string, targetCwd = cwd): ToolDefinition | undefined {
+	switch (name) {
+		case "read": return createReadToolDefinition(targetCwd) as unknown as ToolDefinition;
+		case "bash": return createBashToolDefinition(targetCwd) as unknown as ToolDefinition;
+		case "write": return createWriteToolDefinition(targetCwd) as unknown as ToolDefinition;
+		case "edit": return createEditToolDefinition(targetCwd) as unknown as ToolDefinition;
+		case "grep": return createGrepToolDefinition(targetCwd) as unknown as ToolDefinition;
+		case "find": return createFindToolDefinition(targetCwd) as unknown as ToolDefinition;
+		case "ls": return createLsToolDefinition(targetCwd) as unknown as ToolDefinition;
+		default: return undefined;
+	}
+}
+
+function resolvedBuiltIn(name: string, targetCwd = cwd): ToolDefinition | undefined {
+	const native = nativeBuiltIn(name, targetCwd);
+	if (!native) return undefined;
+	const renderers = fakePi.resolveRenderers(name, native as unknown as ToolRenderers);
+	return { ...native, ...renderers } as ToolDefinition;
+}
+
+async function executeBuiltInWithHooks(
+	name: string,
+	toolCallId: string,
+	args: Record<string, unknown>,
+	ctx: Record<string, unknown>,
+	options: { parentToolCallId?: string } = {},
+): Promise<Record<string, unknown>> {
+	const targetCwd = typeof ctx.cwd === "string" ? ctx.cwd : cwd;
+	const native = nativeBuiltIn(name, targetCwd);
+	assert(native?.execute, `missing native execute for ${name}`);
+	const callEvent = {
+		type: "tool_call",
+		toolName: name,
+		toolCallId,
+		...(options.parentToolCallId ? { parentToolCallId: options.parentToolCallId } : {}),
+		input: args,
+	};
+	for (const handler of fakePi.events.get("tool_call") ?? []) {
+		await handler(callEvent, ctx);
+	}
+	const result = await native.execute(toolCallId, args, ctx.signal, undefined, ctx);
+	let details = result.details;
+	const resultEvent = {
+		type: "tool_result",
+		toolName: name,
+		toolCallId,
+		...(options.parentToolCallId ? { parentToolCallId: options.parentToolCallId } : {}),
+		input: args,
+		content: result.content,
+		details,
+		isError: false,
+	};
+	for (const handler of fakePi.events.get("tool_result") ?? []) {
+		const hookResult = await handler(resultEvent, ctx) as { details?: unknown } | undefined;
+		if (hookResult?.details !== undefined) {
+			details = hookResult.details;
+			resultEvent.details = details;
+		}
+	}
+	return { ...result, details };
+}
+
 function toolComponent(
 	name: string,
 	args: Record<string, unknown>,
 	result: Record<string, unknown>,
-	definition: ToolDefinition | undefined = fakePi.tools.get(name),
+	definition: ToolDefinition | undefined = resolvedBuiltIn(name),
 	componentCwd = cwd,
 ): ToolExecutionComponent {
 	const component = new ToolExecutionComponent(
@@ -165,72 +227,46 @@ for (const reload of [1, 2]) {
 		role: "assistant", timestamp: 98765, provider: "test", model: "test", stopReason: "stop",
 		content: [{ type: "thinking", thinking: "**one**\ntwo\nthree\nfour\nfive\nsix" }],
 	};
-	for (const handler of reloadedPi.events.get("message_update") ?? []) {
-		await handler({ message, assistantMessageEvent: { type: "thinking_start" } }, context);
-	}
 	const component = new AssistantMessageComponent(message as never, true);
-	const active = plain(ensureArray(component.render(width)));
-	assert(active.includes("Thinking") && active.includes("six"), `fresh module lost active thinking: ${active}`);
-	for (const handler of reloadedPi.events.get("message_update") ?? []) {
-		await handler({ message, assistantMessageEvent: { type: "thinking_end" } }, context);
-	}
-	component.updateContent(message as never);
-	const done = plain(ensureArray(component.render(width)));
-	assert(done.includes("… +3 lines (ctrl+o to expand)") && !done.includes("took "), "reload lost completed summary");
-	assert(done.includes("│ one") && !done.includes("**"), "completed thinking exposed Markdown bold markers");
-	for (const handler of reloadedPi.events.get("message_end") ?? []) await handler({ message }, context);
-	component.updateContent(message as never);
-	assert(!plain(ensureArray(component.render(width))).includes("took "), "reload displayed thinking duration");
-	console.log(`OK  thinking: fresh module reload ${reload} keeps live state, theme and completed summary`);
+	const collapsed = plain(ensureArray(component.render(width)));
+	assert(collapsed.includes("Thinking...") && !collapsed.includes("one") && !collapsed.includes("six"), `fresh module did not render static Thinking... label: ${collapsed}`);
+	assert(!collapsed.includes("took "), "reload displayed thinking duration");
+	console.log(`OK  thinking: fresh module reload ${reload} keeps static Thinking... label and shared theme`);
 }
 
 
-// The extension only replaces the seven built-in display adapters.
+// Built-in tools are adapted via Pi's public registerToolRenderer API without
+// re-registering or overwriting Pi's native tool definitions or active loadout.
 for (const name of ["read", "bash", "grep", "find", "ls", "write", "edit"]) {
-	assert(fakePi.tools.has(name), `missing built-in override: ${name}`);
-}
-
-// Built-in overrides retain behavioral metadata added by Pi, not only their
-// schema and executor.
-for (const name of ["read", "bash", "write", "edit"]) {
-	const definition = fakePi.tools.get(name);
-	assert(definition?.constrainedSampling, `${name} lost constrained sampling metadata`);
-}
-assert(typeof fakePi.tools.get("edit")?.prepareArguments === "function", "edit lost legacy argument preparation");
-assert(typeof fakePi.tools.get("bash")?.promptSnippet === "string", "bash lost its prompt snippet");
-assert(Array.isArray(fakePi.tools.get("bash")?.promptGuidelines), "bash lost its prompt guidelines");
-console.log("OK  built-in metadata: constrained sampling and compatibility fields are preserved");
-
-// Display overrides preserve all native model-facing metadata.
-{
-	const definitions = [createReadToolDefinition(cwd), createBashToolDefinition(cwd),
-		createEditToolDefinition(cwd), createWriteToolDefinition(cwd), createGrepToolDefinition(cwd),
-		createFindToolDefinition(cwd), createLsToolDefinition(cwd)];
-	for (const native of definitions) {
-		const actual = fakePi.tools.get(native.name)!;
-		for (const field of ["description", "promptSnippet", "promptGuidelines", "outputSchema", "constrainedSampling", "executionMode", "exposure"]) {
-			assert(JSON.stringify(actual[field]) === JSON.stringify(native[field as keyof typeof native]), `${native.name} lost native ${field}`);
-		}
-		assert(typeof actual.prepareArguments === typeof native.prepareArguments, `${native.name} lost argument preparation`);
+	assert(!fakePi.tools.has(name), `built-in tool should not be re-registered via registerTool: ${name}`);
+	const native = nativeBuiltIn(name)!;
+	const adapter = fakePi.resolveRenderers(name, native as unknown as ToolRenderers);
+	const resolved = { ...native, ...adapter } as ToolDefinition;
+	assert(resolved.renderShell === "self", `${name} did not install self-rendered shell`);
+	assert(typeof resolved.renderCall === "function" && typeof resolved.renderResult === "function", `${name} missing renderers`);
+	assert(resolved.execute === native.execute, `${name} executor was replaced`);
+	for (const field of ["description", "promptSnippet", "promptGuidelines", "outputSchema", "constrainedSampling", "executionMode", "exposure"]) {
+		assert(JSON.stringify(resolved[field]) === JSON.stringify(native[field]), `${name} lost native ${field}`);
 	}
-	console.log("OK  built-in definitions: all prompt and structured-output metadata preserved");
+	assert(typeof resolved.prepareArguments === typeof native.prepareArguments, `${name} lost argument preparation`);
 }
+console.log("OK  built-in renderers: all 7 built-ins use registerToolRenderer without overwriting native definitions");
 
-// Execution context reaches native Bash environment and read's model image limits.
+// Native Bash environment and read image limits remain intact with compact renderers.
 {
 	const dir = mkdtempSync(join(tmpdir(), "pi-cc-context-test-"));
 	try {
 		const context = { cwd: dir, thinkingLevel: "medium", model: { id: "test-model", provider: "test-provider", input: ["text"] },
 			sessionManager: { getSessionId: () => "test-session", getSessionFile: () => undefined } };
 		const command = "node -e 'process.stdout.write(JSON.stringify({session:process.env.PI_SESSION_ID,model:process.env.PI_MODEL,provider:process.env.PI_PROVIDER,level:process.env.PI_REASONING_LEVEL}))'";
-		const bash = fakePi.tools.get("bash")!;
+		const bash = resolvedBuiltIn("bash", dir)!;
 		const result = await bash.execute!("context-bash", { command }, undefined, undefined, context);
 		const text = (result.content as Array<{ text?: string }>)[0].text!;
 		assert(text === JSON.stringify({ session: "test-session", model: "test-model", provider: "test-provider", level: "medium" }), "Bash lost session/model context");
 		assert((result.structuredContent as { output?: string }).output === text, "Bash lost structured output");
 		const path = join(dir, "image.png");
 		writeFileSync(path, Buffer.from(testPng, "base64"));
-		const read = fakePi.tools.get("read")!;
+		const read = resolvedBuiltIn("read", dir)!;
 		const image = await read.execute!("context-read", { path }, undefined, undefined, context);
 		assert((image.details as { imageUnsupportedByModel?: string }).imageUnsupportedByModel === context.model.id, "read lost non-vision model context");
 		const component = toolComponent("read", { path }, image);
@@ -255,7 +291,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	const caps = getCapabilities();
 	try {
 		for (const name of ["read", "mcp__images__render"]) {
-			const definition = fakePi.tools.get(name) ?? { name, label: name, description: "test", parameters: {} };
+			const definition = resolvedBuiltIn(name) ?? { name, label: name, description: "test", parameters: {} };
 			const result = { content: [{ type: "image", data: testPng, mimeType: "image/png" }, { type: "image", data: testPng, mimeType: "image/png" }] };
 			const original = JSON.stringify(result);
 			const component = toolComponent(name, {}, result, definition);
@@ -305,8 +341,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 			const native = createCodemodeToolDefinition();
 			const definition = { ...native, ...fakePi.resolveRenderers("codemode", native) };
 			const code = toolComponent("codemode", { code: "text(1)" }, { content: [{ type: "text", text: output }], details: { calls: [0, 1, 2, 3].map((index) => ({ id: String(index), name: "read", args: "{}", status: "ok" })) } }, definition as never);
-			const thought = new AssistantMessageComponent({ role: "assistant", content: [{ type: "thinking", thinking: output }] } as never);
-			for (const component of [read, code, thought]) {
+			for (const component of [read, code]) {
 				const rendered = plain(component.render(width));
 				assert(!rendered.includes("ctrl+o"), "preview hardcoded the default expand key");
 				assert(keys.length === 0 ? !rendered.includes("to expand") : rendered.includes("ctrl+e to expand"), "preview did not follow the effective expand binding");
@@ -318,7 +353,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	}
 }
 
-// Write/edit expansion uses the configured body limit in every result path.
+// Write/edit display only compact +N -N summaries (no diff body); errors and fallback text obey preview limits.
 {
 	const dir = mkdtempSync(join(tmpdir(), "pi-cc-diff-limit-"));
 	try {
@@ -329,19 +364,31 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 			for (const result of [
 				{ content: [{ type: "text", text }] },
 				{ content: [{ type: "text", text }], isError: true },
-				{ content: [], details: { diff: text, piCcTools: { diffSummary: { added: 10, removed: 0, newFile: false } } } },
-				{ content: [], details: { piCcTools: { renderedDiff: text, diffSummary: { added: 10, removed: 0, newFile: false } } } },
 			]) {
-				const component = toolComponent(name, { path: "test.txt" }, result, fakePi.tools.get(name), dir);
+				const component = toolComponent(name, { path: "test.txt" }, result, resolvedBuiltIn(name), dir);
 				component.setExpanded(true);
 				const rendered = plain(component.render(width));
-				assert(rendered.includes("body-line-0") && rendered.includes("body-line-1"), `${name} dropped the visible diff prefix`);
+				assert(rendered.includes("body-line-0") && rendered.includes("body-line-1"), `${name} dropped fallback/error prefix`);
 				assert(!rendered.includes("body-line-2") && rendered.includes("…"), `${name} ignored the expanded preview limit`);
-				assert(rendered.includes("+10") || !result.details, `${name} dropped diff summary metadata`);
 				assert(component.render(20).every((line) => visibleWidth(line) <= 20), `${name} exceeded narrow width`);
 			}
+			for (const result of [
+				{ content: [], details: { diff: text, piCcTools: { diffSummary: { added: 10, removed: 0, newFile: false } } } },
+				{ content: [], details: { diff: text } },
+			]) {
+				const component = toolComponent(name, { path: "test.txt" }, result, resolvedBuiltIn(name), dir);
+				for (const expanded of [false, true]) {
+					component.setExpanded(expanded);
+					const lines = ensureArray(component.render(width)).filter((line) => stripAnsi(line).trim().length > 0);
+					const rendered = plain(lines);
+					assert(lines.length === 1, `${name} should render as a single line, got ${lines.length}: ${rendered}`);
+					assert(rendered.includes("(+10)"), `${name} dropped inline diff summary: ${rendered}`);
+					assert(!rendered.includes("body-line-0"), `${name} unexpectedly rendered code diff body`);
+					assert(component.render(20).every((line) => visibleWidth(line) <= 20), `${name} exceeded narrow width`);
+				}
+			}
 		}
-		console.log("OK  diff limit: write/edit plain, delta, errors and fallback obey settings");
+		console.log("OK  write/edit summary-only: shows +N -N without diff body; errors/fallback obey limits");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -526,17 +573,17 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		mkdirSync(join(dir, ".pi"));
 		writeFileSync(join(dir, ".pi", "settings.json"), JSON.stringify({ expandedPreviewMaxLines: 3 }));
 		for (const name of ["read", "bash", "write", "edit", "custom"]) {
-			const definition = fakePi.tools.get(name) ?? fakePi.resolveRenderers(name, undefined);
+			const definition = resolvedBuiltIn(name) ?? fakePi.resolveRenderers(name, undefined);
 			const text = "中文abc".repeat(20_000);
-			const diff = name === "write" || name === "edit";
+			const isFileChange = name === "write" || name === "edit";
 			const component = toolComponent(name, {}, {
-				content: [{ type: "text", text }], details: diff ? { diff: "+" + text } : { fullOutputPath: "/tmp/out" },
+				content: [{ type: "text", text }], details: isFileChange ? undefined : { fullOutputPath: "/tmp/out" },
 			}, definition as never, dir);
 			component.setExpanded(true);
 			const lines = component.render(40);
 			assert(lines.filter((line) => line.includes("中文")).length === 3 && plain(lines).includes("preview limit"), `${name} did not bound visual rows`);
 			assert(lines.every((line) => visibleWidth(line) <= 40), `${name} exceeded the available width`);
-			assert(diff || plain(lines).includes("/tmp/out"), `${name} clipped the output path`);
+			assert(isFileChange || plain(lines).includes("/tmp/out"), `${name} clipped the output path`);
 			assert(component.render(40) === lines, `${name} rebuilt unchanged lines`);
 		}
 		console.log("OK  expanded output: bounded long lines, footer, narrow width and redraw cache");
@@ -568,7 +615,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 // Bash partial results show a width-bounded 3-line tail preview and elapsed
 // time, then clear the live timer and retain a compact duration on completion.
 {
-	const definition = fakePi.tools.get("bash");
+	const definition = resolvedBuiltIn("bash");
 	assert(definition, "missing bash definition");
 	const component = new ToolExecutionComponent(
 		"bash",
@@ -604,7 +651,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	for (const started of [false, true]) {
 		const component = new ToolExecutionComponent(
 			"bash", `recorded-duration-${started}`, { command: "echo done" },
-			{ showImages: false }, fakePi.tools.get("bash") as never, fakeUi as never, cwd,
+			{ showImages: false }, resolvedBuiltIn("bash") as never, fakeUi as never, cwd,
 		);
 		if (started) component.markExecutionStarted();
 		component.setArgsComplete();
@@ -628,8 +675,8 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	];
 	const text = `\x1b[38;2;12;34;56mcolored\x1b[0m${controls.join("")} ordinary 中文\nlast line`;
 	const cases: Array<[string, Record<string, unknown>, ToolDefinition | undefined]> = [
-		["bash", { command: "test-output" }, fakePi.tools.get("bash")],
-		["read", { path: "test.txt" }, fakePi.tools.get("read")],
+		["bash", { command: "test-output" }, resolvedBuiltIn("bash")],
+		["read", { path: "test.txt" }, resolvedBuiltIn("read")],
 		["mcp__demo__safe", {}, { name: "mcp__demo__safe", label: "safe", description: "test", parameters: {} }],
 	];
 	for (const [name, args, definition] of cases) {
@@ -695,18 +742,17 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		}
 	}
 	for (const name of ["write", "edit"]) {
-		for (const details of [{ diff: `+colored${controls.join("")}` }, { piCcTools: { renderedDiff: `+colored${controls.join("")}` } }]) {
-			const result = { content: [{ type: "text", text }], details };
-			const original = JSON.stringify(result);
-			const component = toolComponent(name, { path: "test.txt" }, result);
-			for (const expanded of [false, true]) {
-				component.setExpanded(expanded);
-				const output = plain(component.render(width));
-				assert(output.includes("+colored"), `${name}: diff content missing`);
-				assert(!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(output), `${name}: active control in diff`);
-			}
-			assert(JSON.stringify(result) === original, `${name}: rendering mutated diff details`);
+		const result = { content: [{ type: "text", text }], details: { diff: `+colored${controls.join("")}` } };
+		const original = JSON.stringify(result);
+		const component = toolComponent(name, { path: "test.txt" }, result);
+		for (const expanded of [false, true]) {
+			component.setExpanded(expanded);
+			const output = plain(component.render(width));
+			assert(output.includes("+1"), `${name}: summary count missing`);
+			assert(!output.includes("+colored"), `${name}: diff body should not render`);
+			assert(!/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(output), `${name}: active control leaked`);
 		}
+		assert(JSON.stringify(result) === original, `${name}: rendering mutated diff details`);
 	}
 	console.log("OK  result display: terminal controls removed, colors/text and original results preserved");
 }
@@ -1011,11 +1057,11 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	const workingMessages: Array<string | undefined> = [];
 	const visibility: boolean[] = [];
 	const thinkingLabels: Array<string | undefined> = [];
-	const autocompleteProviders: Array<(current: AutocompleteProvider) => AutocompleteProvider> = [];
+	let autocompleteRegistered = 0;
 	const ui = {
 		theme,
-		addAutocompleteProvider(factory: (current: AutocompleteProvider) => AutocompleteProvider) {
-			autocompleteProviders.push(factory);
+		addAutocompleteProvider() {
+			autocompleteRegistered++;
 		},
 		setWorkingIndicator(value?: { frames?: string[] }) { workingIndicators.push(value); },
 		setWorkingMessage(value?: string) { workingMessages.push(value); },
@@ -1027,46 +1073,18 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		for (const handler of fakePi.events.get(name) ?? []) await handler({ type: name }, context);
 	}
 
-	// The session lifecycle must register `$` through Pi's wrapper API so its
-	// trigger survives pi-subagents' `@` wrapper in either load order.
-	assert(autocompleteProviders.length === 1, "session_start did not register the skill autocomplete provider");
-	const createSkillProvider = autocompleteProviders[0]!;
-	const createMentionProvider = (current: AutocompleteProvider): AutocompleteProvider => ({
-		triggerCharacters: ["@"],
-		getSuggestions: (...args) => current.getSuggestions(...args),
-		applyCompletion: (...args) => current.applyCompletion(...args),
-		shouldTriggerFileCompletion: (...args) => current.shouldTriggerFileCompletion?.(...args) ?? true,
-	});
-	for (const wrappers of [
-		[createMentionProvider, createSkillProvider],
-		[createSkillProvider, createMentionProvider],
+	// `$skill` handling is intentionally omitted (delegated to dedicated extensions such as pi-skill-dollar).
+	assert(autocompleteRegistered === 0, "extension unexpectedly registered a $skill autocomplete provider");
+	assert(!(Symbol.for("pi-cc-tools:skill-autocomplete") in Editor.prototype), "extension unexpectedly patched Editor.prototype");
+	const sections: Record<string, string> = { referenced_skills: "KEEP_ME" };
+	for (const event of [
+		{ type: "before_agent_start", messageType: "user", prompt: "Use $demo", systemPromptOptions: { sections } },
+		{ type: "before_agent_start", messageType: "custom", message: { role: "custom", content: "hi" }, systemPromptOptions: { sections } },
 	]) {
-		let fileCompletionDelegated = false;
-		let provider: AutocompleteProvider = new CombinedAutocompleteProvider([
-			{ name: "skill:code-review", description: "Review code" },
-		], cwd);
-		provider.shouldTriggerFileCompletion = () => {
-			fileCompletionDelegated = true;
-			return false;
-		};
-		const triggerCharacters: string[] = [];
-		for (const wrap of wrappers) {
-			provider = wrap(provider);
-			triggerCharacters.push(...(provider.triggerCharacters ?? []));
-		}
-		provider.triggerCharacters = [...new Set(triggerCharacters)];
-
-		assert(provider.triggerCharacters.includes("@"), "agent mention trigger was dropped");
-		assert(provider.triggerCharacters.includes("$"), "skill trigger was dropped");
-		const suggestions = await provider.getSuggestions(["$"], 0, 1, { signal: new AbortController().signal });
-		const skill = suggestions?.items.find((item) => item.value === "code-review");
-		assert(skill, "skill suggestions were not returned");
-		const completion = provider.applyCompletion(["$"], 0, 1, skill, "$");
-		assert(completion.lines[0] === "$code-review ", "skill completion was not delegated");
-		assert(provider.shouldTriggerFileCompletion?.(["plain"], 0, 5) === false, "file completion result changed");
-		assert(fileCompletionDelegated, "file completion was not delegated");
+		for (const handler of fakePi.events.get("before_agent_start") ?? []) await handler(event, context);
+		assert(sections.referenced_skills === "KEEP_ME", `before_agent_start modified referenced_skills on ${event.messageType} turn`);
 	}
-	console.log("OK  skill autocomplete: lifecycle registration survives other provider wrappers");
+	console.log("OK  no $skill overlap: Editor untouched and referenced_skills preserved across user/custom turns");
 
 	assert(workingIndicators.length > 0 && workingIndicators.at(-1) === undefined, "default working indicator was not restored");
 	assert(workingMessages.length > 0 && workingMessages.at(-1) === undefined, "default working message was not restored");
@@ -1150,7 +1168,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 // ── Pending (partial) status dots align with completed dots ──
 {
 	// Pending read
-	const definition = fakePi.tools.get("read");
+	const definition = resolvedBuiltIn("read");
 	assert(definition, "missing read definition");
 	const pending = new ToolExecutionComponent("read", "test-pending-align", { path: "f" }, { showImages: false }, definition as never, fakeUi as never, cwd);
 	pending.markExecutionStarted();
@@ -1260,140 +1278,133 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	console.log("OK  alignment: todo and subagent widgets use full terminal width");
 }
 
-// ── Write/edit summaries count replacements and show changed lines ──
+// ── Write/edit render single-line `Edit path (+N -N)` without `x edits` or diff body ──
 {
 	const tempDirectory = mkdtempSync(join(tmpdir(), "pi-cc-tools-test-"));
-	const previousRenderer = process.env.PI_CC_TOOLS_DIFF_RENDERER;
-	process.env.PI_CC_TOOLS_DIFF_RENDERER = "plain";
+	const previousHome = process.env.HOME;
 	try {
 		const path = "@sample　file.txt";
 		writeFileSync(join(tempDirectory, path), "alpha\nold\nomega\n");
 
-		const writeDefinition = fakePi.tools.get("write");
-		assert(writeDefinition?.execute, "missing write execute override");
+		const writeDefinition = resolvedBuiltIn("write", tempDirectory);
 		const writeArgs = { path, content: "alpha\nnew\nomega\n" };
-		const writeResult = await writeDefinition.execute(
-			"test-write-summary",
-			writeArgs,
-			undefined,
-			undefined,
-			{ cwd: tempDirectory },
-		);
-		const writeComponent = toolComponent("write", writeArgs, writeResult, writeDefinition);
-		const writeOutput = plain(ensureArray(writeComponent.render(width)));
-		assert(writeOutput.includes(path), "write changed a literal @ or Unicode space");
-		assert(writeOutput.includes("+1 -1"), `write replacement summary was wrong: ${writeOutput}`);
-		assert(writeOutput.includes("-2 old") && writeOutput.includes("+2 new"), `write diff content missing: ${writeOutput}`);
-		const restoredWriteResult = JSON.parse(JSON.stringify(writeResult)) as Record<string, unknown>;
-		const restoredWriteOutput = plain(ensureArray(toolComponent("write", writeArgs, restoredWriteResult, writeDefinition).render(width)));
-		assert(restoredWriteOutput.includes("+1 -1"), `serialized write summary was lost: ${restoredWriteOutput}`);
-
-		const editDefinition = fakePi.tools.get("edit");
-		assert(editDefinition?.execute, "missing edit execute override");
-		const editArgs = { path, edits: [{ oldText: "new", newText: "newer" }] };
-		const editResult = await editDefinition.execute(
-			"test-edit-summary",
-			editArgs,
-			undefined,
-			undefined,
-			{ cwd: tempDirectory },
-		);
-		const editComponent = toolComponent("edit", editArgs, editResult, editDefinition);
-		const editOutput = plain(ensureArray(editComponent.render(width)));
-		assert(editOutput.includes("+1 -1"), `edit replacement summary was wrong: ${editOutput}`);
-		assert(editOutput.includes("-2 new") && editOutput.includes("+2 newer"), `edit diff content missing: ${editOutput}`);
-		console.log("OK  write/edit summaries: both render replacement diff content");
-	} finally {
-		if (previousRenderer === undefined) delete process.env.PI_CC_TOOLS_DIFF_RENDERER;
-		else process.env.PI_CC_TOOLS_DIFF_RENDERER = previousRenderer;
-		rmSync(tempDirectory, { recursive: true, force: true });
-	}
-}
-
-// ── Optional git-delta rendering is cached on file-change results ──
-{
-	const tempDirectory = mkdtempSync(join(tmpdir(), "pi-cc-tools-delta-test-"));
-	const previousPath = process.env.PATH;
-	const previousRenderer = process.env.PI_CC_TOOLS_DIFF_RENDERER;
-	try {
-		const binDirectory = join(tempDirectory, "bin");
-		const deltaPath = join(binDirectory, "delta");
-		await import("node:fs/promises").then(({ mkdir }) => mkdir(binDirectory));
-		writeFileSync(deltaPath, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat >/dev/null\nprintf '\\nDELTA RENDERED\\n- old from delta\\n+ new from delta\\n'\n");
-		chmodSync(deltaPath, 0o755);
-		process.env.PATH = `${binDirectory}:${previousPath ?? ""}`;
-		process.env.PI_CC_TOOLS_DIFF_RENDERER = "delta";
-
-		const path = "delta-sample.txt";
-		mkdirSync(join(tempDirectory, ".pi"));
-		writeFileSync(join(tempDirectory, ".pi", "settings.json"), JSON.stringify({ diffTheme: "catppuccin-macchiato" }));
-		writeFileSync(join(tempDirectory, path), "old\n");
-		const writeDefinition = fakePi.tools.get("write");
-		assert(writeDefinition?.execute, "missing write execute override");
-		const writeArgs = { path, content: "new\n" };
-		const writeResult = await writeDefinition.execute(
-			"test-write-delta",
-			writeArgs,
-			undefined,
-			undefined,
-			{ cwd: tempDirectory },
-		);
-		const writeComponent = toolComponent("write", writeArgs, writeResult, writeDefinition);
-		const writeOutput = plain(ensureArray(writeComponent.render(width)));
-		assert(writeOutput.includes("DELTA RENDERED"), `delta output missing: ${writeOutput}`);
-		const deltaArgs = readFileSync(`${deltaPath}.args`, "utf8");
-		assert(writeOutput.includes("+1 -1"), `delta summary missing: ${writeOutput}`);
-		assert(deltaArgs.includes("--no-gitconfig"), `delta did not ignore verbose user config: ${deltaArgs}`);
-		assert(deltaArgs.includes("--file-style=omit"), `delta did not omit file header: ${deltaArgs}`);
-		assert(deltaArgs.includes("--hunk-header-style=omit"), `delta did not omit hunk header: ${deltaArgs}`);
-		assert(!deltaArgs.includes("--line-numbers"), `delta should not keep line numbers: ${deltaArgs}`);
-		assert(deltaArgs.includes("--syntax-theme=Catppuccin Macchiato"), `delta did not use Catppuccin syntax theme: ${deltaArgs}`);
-		assert(deltaArgs.includes("--minus-style=syntax #4c3a4c"), `delta did not use Catppuccin minus style: ${deltaArgs}`);
-		assert(deltaArgs.includes("--plus-style=syntax #3e4b4c"), `delta did not use Catppuccin plus style: ${deltaArgs}`);
-		assert(!deltaArgs.includes("--color-only"), `delta still uses structure-preserving color-only mode: ${deltaArgs}`);
-		console.log("OK  write/edit renderer: optional compact delta output is used when configured");
-	} finally {
-		if (previousPath === undefined) delete process.env.PATH;
-		else process.env.PATH = previousPath;
-		if (previousRenderer === undefined) delete process.env.PI_CC_TOOLS_DIFF_RENDERER;
-		else process.env.PI_CC_TOOLS_DIFF_RENDERER = previousRenderer;
-		rmSync(tempDirectory, { recursive: true, force: true });
-	}
-}
-
-// ── Referenced skills use transcript-aware structured prompt sections ──
-{
-	const tempDirectory = mkdtempSync(join(tmpdir(), "pi-cc-tools-skill-section-"));
-	try {
-		const skillPath = join(tempDirectory, "SKILL.md");
-		writeFileSync(skillPath, "---\nname: demo\n---\n\nFollow the demo workflow.\n");
-		fakePi.commands = [{
-			name: "skill:demo",
-			source: "skill",
-			sourceInfo: { path: skillPath, baseDir: tempDirectory },
-		}];
-		const event = {
-			prompt: "Use $demo for this task",
-			systemPrompt: "base prompt",
-			systemPromptOptions: { sections: {} as Record<string, string> },
-		};
-		let result: unknown;
-		for (const handler of fakePi.events.get("before_agent_start") ?? []) {
-			result = await handler(event, { hasUI: false, cwd, ui: {} });
+		const writeResult = await executeBuiltInWithHooks("write", "test-write-summary", writeArgs, { cwd: tempDirectory });
+		assert(!("diff" in ((writeResult.details as Record<string, unknown>) ?? {})), "write should not persist diff text in details");
+		const writeComponent = toolComponent("write", writeArgs, writeResult, writeDefinition, tempDirectory);
+		for (const expanded of [false, true]) {
+			writeComponent.setExpanded(expanded);
+			const visible = ensureArray(writeComponent.render(width)).filter((line) => stripAnsi(line).trim().length > 0);
+			const writeOutput = plain(visible);
+			assert(visible.length === 1, `write should render on one line: ${writeOutput}`);
+			assert(writeOutput === `● Write ${path} (+1 -1)`, `unexpected write single-line format: ${writeOutput}`);
 		}
-		assert(result === undefined, "referenced skill forced a full system prompt replacement");
-		const section = event.systemPromptOptions.sections.referenced_skills;
-		assert(section?.includes("Follow the demo workflow."), "referenced skill section was not populated");
-		assert(!section.includes("<referenced_skills>"), "structured section redundantly included its XML wrapper");
-		console.log("OK  prompt patch: referenced skills use a structured transcript section");
+		const restoredWriteResult = JSON.parse(JSON.stringify(writeResult)) as Record<string, unknown>;
+		const restoredWriteOutput = plain(ensureArray(toolComponent("write", writeArgs, restoredWriteResult, writeDefinition, tempDirectory).render(width)));
+		assert(restoredWriteOutput.includes(`Write ${path} (+1 -1)`), `serialized write summary was lost: ${restoredWriteOutput}`);
+
+		// New file and unchanged writes use single-line fast paths.
+		const newWriteResult = await executeBuiltInWithHooks("write", "test-write-new", { path: "brand-new.txt", content: "one\ntwo\nthree\n" }, { cwd: tempDirectory });
+		const newWriteOutput = plain(ensureArray(toolComponent("write", { path: "brand-new.txt" }, newWriteResult, writeDefinition, tempDirectory).render(width)));
+		assert(newWriteOutput.includes("● Write brand-new.txt (new file +3)"), `new file write summary was wrong: ${newWriteOutput}`);
+
+		const unchangedWriteResult = await executeBuiltInWithHooks("write", "test-write-same", { path: "brand-new.txt", content: "one\ntwo\nthree\n" }, { cwd: tempDirectory });
+		const unchangedWriteOutput = plain(ensureArray(toolComponent("write", { path: "brand-new.txt" }, unchangedWriteResult, writeDefinition, tempDirectory).render(width)));
+		assert(unchangedWriteOutput.includes("● Write brand-new.txt (unchanged)"), `unchanged write summary was wrong: ${unchangedWriteOutput}`);
+
+		// Home (~/) paths resolve identically to Pi's native write tool.
+		process.env.HOME = tempDirectory;
+		writeFileSync(join(tempDirectory, "home-existing.txt"), "before\n");
+		const homeWriteResult = await executeBuiltInWithHooks("write", "test-write-home", { path: "~/home-existing.txt", content: "after\n" }, { cwd: cwd });
+		const homeWriteOutput = plain(ensureArray(toolComponent("write", { path: "~/home-existing.txt" }, homeWriteResult, writeDefinition, cwd).render(width)));
+		assert(homeWriteOutput.includes("● Write ~/home-existing.txt (+1 -1)"), `write misidentified ~/ existing file: ${homeWriteOutput}`);
+
+		// Nested codemode write calls (parentToolCallId set) skip diff computation.
+		const nestedWriteResult = await executeBuiltInWithHooks(
+			"write",
+			"parent/1",
+			{ path: "nested.txt", content: "hello\n" },
+			{ cwd: tempDirectory },
+			{ parentToolCallId: "parent" },
+		);
+		assert(nestedWriteResult.details === undefined, "nested write unnecessarily attached diff details");
+
+		// Multi-edit call omits `(N edits)` and renders one line: `● Edit <path> (+N -N)`.
+		const editDefinition = resolvedBuiltIn("edit", tempDirectory);
+		const editArgs = {
+			path,
+			edits: [
+				{ oldText: "alpha", newText: "alpha1\nalpha2" },
+				{ oldText: "new", newText: "newer\nextra" },
+			],
+		};
+		const editResult = await executeBuiltInWithHooks("edit", "test-edit-summary", editArgs, { cwd: tempDirectory });
+		const editComponent = toolComponent("edit", editArgs, editResult, editDefinition, tempDirectory);
+		for (const expanded of [false, true]) {
+			editComponent.setExpanded(expanded);
+			const visible = ensureArray(editComponent.render(width)).filter((line) => stripAnsi(line).trim().length > 0);
+			const editOutput = plain(visible);
+			assert(visible.length === 1, `edit should render on one line: ${editOutput}`);
+			assert(editOutput === `● Edit ${path} (+4 -2)`, `unexpected edit single-line format: ${editOutput}`);
+			assert(!editOutput.includes("edits"), `edit should not show (N edits): ${editOutput}`);
+		}
+
+		// Long file paths stay on one line, preserve filename and (+N -N) across terminal widths.
+		const longPath = "packages/very-long-workspace/src/modes/interactive/components/tool-execution.ts";
+		const longEdit = toolComponent("edit", { path: longPath }, {
+			content: [{ type: "text", text: "ok" }],
+			details: { piCcTools: { diffSummary: { added: 60, removed: 117, newFile: false } } },
+		}, editDefinition, tempDirectory);
+		for (const renderWidth of [120, 60, 44, 30, 20, 12, 1]) {
+			const rendered = ensureArray(longEdit.render(renderWidth));
+			const visible = rendered.filter((line) => stripAnsi(line).trim().length > 0);
+			assert(visible.length === 1, `long edit wrapped to ${visible.length} lines at width ${renderWidth}`);
+			assert(rendered.every((line) => visibleWidth(line) <= renderWidth), `long edit overflowed width ${renderWidth}`);
+			const text = plain(visible);
+			if (renderWidth >= 44) {
+				assert(text.includes("tool-execution.ts") && text.includes("(+60 -117)"), `long edit dropped filename or summary at width ${renderWidth}: ${text}`);
+			} else if (renderWidth >= 24) {
+				assert(text.includes("(+60 -117)"), `long edit dropped (+60 -117) at width ${renderWidth}: ${text}`);
+			}
+		}
+
+		// CJK long paths truncate on grapheme boundaries without exceeding width.
+		const cjkPath = "工作空间/子目录结构/非常长的中文配置文件名称说明.json";
+		const cjkEdit = toolComponent("edit", { path: cjkPath }, {
+			content: [{ type: "text", text: "ok" }],
+			details: { piCcTools: { diffSummary: { added: 8, removed: 3, newFile: false } } },
+		}, editDefinition, tempDirectory);
+		for (const renderWidth of [40, 24, 16]) {
+			const rendered = ensureArray(cjkEdit.render(renderWidth));
+			assert(rendered.every((line) => visibleWidth(line) <= renderWidth), `CJK edit overflowed width ${renderWidth}`);
+			if (renderWidth >= 24) assert(plain(rendered).includes("(+8 -3)"), `CJK edit dropped (+8 -3) at width ${renderWidth}`);
+		}
+
+		// Resumed edit history without details.piCcTools computes +N -N inline from native details.diff.
+		const legacyEditOutput = plain(ensureArray(toolComponent("edit", editArgs, {
+			content: [{ type: "text", text: "ok" }],
+			details: { diff: "-2 old\n+2 new\n+3 extra" },
+		}, editDefinition, tempDirectory).render(width)));
+		assert(legacyEditOutput.includes(`● Edit ${path} (+2 -1)`) && !legacyEditOutput.includes("+3 extra"), `legacy edit summary was wrong: ${legacyEditOutput}`);
+
+		// Large files (> 512KB) skip pre-read cleanly without blocking or bloating details.
+		const largePath = "large-file.txt";
+		writeFileSync(join(tempDirectory, largePath), "a".repeat(600_000));
+		const largeWriteResult = await executeBuiltInWithHooks("write", "test-write-large", { path: largePath, content: "b".repeat(600_000) }, { cwd: tempDirectory });
+		assert(largeWriteResult.details === undefined, "oversized write unexpectedly persisted diff details");
+
+		console.log("OK  write/edit single-line: `Edit path (+N -N)`, long/CJK path clipping, no `x edits`");
 	} finally {
-		fakePi.commands = [];
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
 		rmSync(tempDirectory, { recursive: true, force: true });
 	}
 }
 
-// ── Thinking keeps one label, a live tail and compact summary, without timing ──
+// ── Thinking shows static `Thinking...` when collapsed; click / Ctrl+O still expands ──
 {
+	const thinkingTextAnsi = theme.getColorMode() === "truecolor"
+		? "\x1b[38;2;165;173;203m"
+		: "\x1b[38;5;146m";
 	const historicalMessage = {
 		role: "assistant",
 		content: [{ type: "thinking", thinking: "historical thought" }],
@@ -1404,146 +1415,40 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	const historical = new AssistantMessageComponent(historicalMessage as never, true);
 	const historicalRender = ensureArray(historical.render(width));
 	const historicalOutput = plain(historicalRender);
-	assert(historicalOutput.includes("Thinking"), "historical static label was missing");
+	assert(historicalOutput.includes("Thinking..."), "historical static Thinking... label was missing");
+	assert(!historicalOutput.includes("historical thought"), "collapsed thinking leaked thought text");
 	assert(!historicalOutput.includes("took "), "historical duration remained visible");
-	assertTextStartsAtColumnZero(historicalRender, "Thinking");
+	assert(historicalRender.join("\n").includes(thinkingTextAnsi), "collapsed thinking did not use Macchiato Subtext 0");
+	assertTextStartsAtColumnZero(historicalRender, "Thinking...");
 
-	const currentMessageBase = {
+	const currentMessage = {
 		role: "assistant",
 		stopReason: "stop",
 		timestamp: 2,
 		provider: "test",
 		model: "test",
-	};
-	for (const handler of fakePi.events.get("message_update") ?? []) {
-		await handler({
-			type: "message_update",
-			message: {
-				...currentMessageBase,
-				content: [{ type: "thinking", thinking: "" }],
-			},
-			assistantMessageEvent: { type: "thinking_start" },
-		}, {});
-	}
-
-	const currentDeltaMessage = {
-		...currentMessageBase,
 		content: [{
 			type: "thinking",
 			thinking: Array.from({ length: 12 }, (_, index) => `thought-line-${String(index + 1).padStart(2, "0")}`).join("\n"),
 		}],
 	};
-	for (const handler of fakePi.events.get("message_update") ?? []) {
-		await handler({
-			type: "message_update",
-			message: currentDeltaMessage,
-			assistantMessageEvent: { type: "thinking_delta" },
-		}, {});
-	}
-	const current = new AssistantMessageComponent(currentDeltaMessage as never, true);
-	const activeRender = ensureArray(current.render(width));
-	const thinkingTextAnsi = theme.getColorMode() === "truecolor"
-		? "\x1b[38;2;165;173;203m"
-		: "\x1b[38;5;146m";
-	assert(activeRender.join("\n").includes(thinkingTextAnsi), "active thinking did not use Macchiato Subtext 0");
-	const activeOutput = plain(activeRender);
-	assert(activeOutput.includes("Thinking") && !activeOutput.includes("Thinking…"), "active thinking label was not stable");
-	assert(!/Thinking for |\d+(?:ms|\.\d+s)/.test(activeOutput), "active thinking duration remained visible");
-	assert(activeOutput.includes("thought-line-12"), "active thinking omitted the newest line");
-	assert(activeOutput.includes("thought-line-10"), "active thinking omitted one of the last three lines");
-	assert(!activeOutput.includes("thought-line-09"), "active thinking exceeded three preview lines");
-	assert(activeOutput.split("\n").includes("  …"), "active thinking omitted the older-content marker");
-	assert(activeOutput.split("\n").filter((line) => line.includes("thought-line-")).length === 3, "active thinking tail was not three lines");
-	assert(ensureArray(current.render(20)).every((line) => visibleWidth(line) <= 20), "active thinking exceeded narrow width");
-	assertTextStartsAtColumnZero(activeRender, "Thinking");
+	const current = new AssistantMessageComponent(currentMessage as never, true);
+	current.updateContent(currentMessage as never, true);
+	assert((current as unknown as { isStreaming: boolean }).isStreaming, "streaming flag was dropped by wrapper");
+	const collapsedLines = ensureArray(current.render(width));
+	const collapsedVisible = collapsedLines.map(stripTerminalSequences).filter((line) => line.trim().length > 0);
+	assert(collapsedVisible.length === 1 && collapsedVisible[0] === "Thinking...", `collapsed thinking was not a single Thinking... row: ${JSON.stringify(collapsedVisible)}`);
+	assert(ensureArray(current.render(1)).every((line) => visibleWidth(line) <= 1), "tiny viewport exceeded width");
 
-	historical.invalidate();
-	const unchangedHistory = plain(ensureArray(historical.render(width)));
-	assert(unchangedHistory.includes("Thinking"), "active thinking changed a historical label");
-
-	assert(!unchangedHistory.includes("thought-line-12"), "current thinking leaked into history");
-
-	await new Promise((resolve) => setTimeout(resolve, 220));
-	current.updateContent(currentDeltaMessage as never);
-	const refreshedOutput = plain(ensureArray(current.render(width)));
-	assert(refreshedOutput === activeOutput, "active thinking preview changed without new content");
-	const nextDeltaMessage = {
-		...currentMessageBase,
-		content: [{ type: "thinking", thinking: `${currentDeltaMessage.content[0].thinking}\nthought-line-13` }],
-	};
-	current.updateContent(nextDeltaMessage as never);
-	const nextOutput = plain(ensureArray(current.render(width)));
-	assert(nextOutput.includes("thought-line-13") && !nextOutput.includes("thought-line-10"), "active thinking tail did not advance");
+	// Mouse click and Ctrl+O still expand and collapse thinking cleanly.
 	const thinkingRegion = (current as unknown as { contentContainer: Container }).contentContainer.children.find((child) => "onMouse" in child) as { handleMouse: (event: unknown) => unknown };
 	assert(thinkingRegion, "native thinking mouse region was removed");
 	thinkingRegion.handleMouse({ type: "click", button: "left" });
-	const expandedOutput = plain(ensureArray(current.render(width)));
-	assert(expandedOutput.includes("thought-line-01"), "native click did not reveal full thinking");
+	assert(plain(ensureArray(current.render(width))).includes("thought-line-01"), "native click did not reveal full thinking");
 	const expandedRegion = (current as unknown as { contentContainer: Container }).contentContainer.children.find((child) => "onMouse" in child) as { handleMouse: (event: unknown) => unknown };
 	expandedRegion.handleMouse({ type: "click", button: "left" });
 	assert(!plain(ensureArray(current.render(width))).includes("thought-line-01"), "native click did not collapse thinking");
 
-	const headingMessage = {
-		...currentMessageBase,
-		content: [{ type: "thinking", thinking: "**Checking diff formatting**" }],
-	};
-	current.updateContent(headingMessage as never);
-	const headingOutput = plain(ensureArray(current.render(width)));
-	assert(headingOutput.includes("│ Checking diff formatting"), "thinking heading was not plain text");
-	assert(!headingOutput.includes("**"), "thinking preview exposed Markdown bold markers");
-	assert(headingMessage.content[0].thinking === "**Checking diff formatting**", "preview mutated original thinking");
-
-	const safeMessage = {
-		...currentMessageBase,
-		content: [{ type: "thinking", thinking: "old\nwide 汉字🙂 text with a long trailing segment\n\u001b[2Jlatest" }],
-	};
-	current.updateContent(safeMessage as never);
-	const safeRender = ensureArray(current.render(16));
-	const safeOutput = plain(safeRender);
-	assert(safeOutput.includes("latest"), "short thinking preview was incorrect");
-	assert(!safeRender.join("").includes("\u001b[2J"), "thinking preview preserved terminal controls");
-	assert(safeRender.every((line) => visibleWidth(line) <= 16), "wide thinking preview exceeded narrow width");
-
-	const paragraphMessage = {
-		...currentMessageBase,
-		content: [{ type: "thinking", thinking: "word ".repeat(80) + "NEWEST" }],
-	};
-	current.updateContent(paragraphMessage as never, true);
-	assert((current as unknown as { isStreaming: boolean }).isStreaming, "streaming flag was dropped by wrapper");
-	const paragraphLines = ensureArray(current.render(36));
-	assert(plain(paragraphLines).includes("NEWEST"), "long paragraph hid the latest streaming text");
-	assert(paragraphLines.filter((line) => line.includes("│")).length === 3, "paragraph did not fill three visual lines");
-	assert(paragraphLines.some((line) => line.includes(theme.fg("borderMuted", "│"))), "thinking connector differs from tool connector");
-	paragraphMessage.content[0].thinking += " " + "more ".repeat(40) + "UPDATED";
-	for (const handler of fakePi.events.get("message_update") ?? []) {
-		await handler({ message: paragraphMessage, assistantMessageEvent: { type: "thinking_delta" } }, {});
-	}
-	current.updateContent(paragraphMessage as never, true);
-	const updatedParagraph = plain(ensureArray(current.render(36)));
-	assert(updatedParagraph.includes("UPDATED") && !updatedParagraph.includes("NEWEST"), "paragraph tail failed to roll on delta");
-	assert(ensureArray(current.render(1)).every((line) => visibleWidth(line) <= 1), "tiny viewport exceeded width");
-
-
-	const thinkingEndMessage = {
-		...currentMessageBase,
-		content: currentDeltaMessage.content,
-	};
-	for (const handler of fakePi.events.get("message_update") ?? []) {
-		await handler({
-			type: "message_update",
-			message: thinkingEndMessage,
-			assistantMessageEvent: { type: "thinking_end" },
-		}, {});
-	}
-	current.updateContent(thinkingEndMessage as never);
-	const completedRender = ensureArray(current.render(width));
-	assert(completedRender.join("\n").includes(thinkingTextAnsi), "completed thinking label did not use Macchiato Subtext 0");
-	const completedOutput = plain(completedRender);
-	assert(completedOutput.includes("Thinking"), "completed static thinking label was missing");
-	assert(!completedOutput.includes("took ") && !completedOutput.includes("Thought"), "completed thinking label or timing changed");
-	assert(completedOutput.includes("… +9 lines (ctrl+o to expand)"), "completed thinking summary missing");
-	assert(!completedOutput.includes("thought-line-12"), "completed thinking content did not collapse");
-	assertTextStartsAtColumnZero(completedRender, "Thinking");
 	const expansionHost = {
 		toolOutputExpanded: false,
 		loadedResourcesContainer: new Container(),
@@ -1557,25 +1462,8 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	setToolsExpanded.call(expansionHost, true);
 	assert(plain(ensureArray(current.render(width))).includes("thought-line-12"), "Ctrl+O did not expand thinking");
 	setToolsExpanded.call(expansionHost, false);
-	assert(plain(ensureArray(current.render(width))).includes("ctrl+o to expand"), "Ctrl+O did not restore thinking summary");
-
-
-	const finalMessage = {
-		...currentMessageBase,
-		content: currentDeltaMessage.content,
-	};
-	for (const handler of fakePi.events.get("message_end") ?? []) {
-		await handler({ type: "message_end", message: finalMessage }, {});
-	}
-	assert(!("_piCcToolsThinkDurationMs" in finalMessage), "thinking duration was still persisted");
-	const reloaded = new AssistantMessageComponent(finalMessage as never, true);
-	const reloadedRender = ensureArray(reloaded.render(width));
-	const reloadedOutput = plain(reloadedRender);
-	assert(reloadedOutput.includes("Thinking"), "reloaded static thinking label was missing");
-	assert(!reloadedOutput.includes("took "), "persisted thinking duration remained visible");
-	assert(!reloadedOutput.includes("thought-line-12"), "persisted thinking content was not collapsed");
-	assertTextStartsAtColumnZero(reloadedRender, "Thinking");
-	console.log("OK  thinking: visual-line tail, shared connector colors, Ctrl+O, stable label, no timing, history");
+	assert(plain(ensureArray(current.render(width))).includes("Thinking...") && !plain(ensureArray(current.render(width))).includes("thought-line-12"), "Ctrl+O did not collapse back to Thinking...");
+	console.log("OK  thinking: static Thinking... label without thought preview, click & Ctrl+O expand preserved");
 }
 
 
@@ -1597,7 +1485,7 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	console.log("OK  thinking cache: expanded rows reused, width and invalidation rebuild");
 }
 
-// Theme switches must update local previews without changing native theme tokens.
+// Theme switches must update local thinking label/color without changing native theme tokens.
 {
 	const context = {
 		hasUI: true, cwd,
@@ -1610,9 +1498,9 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 		initTheme("light", false);
 		const lightThinking = theme.getFgAnsi("thinkingText");
 		component.invalidate();
-		assert(ensureArray(component.render(width)).join("\n").includes(theme.fg("borderMuted", "│")), "thinking used a stale theme after switching");
-		(component as unknown as { setExpanded(expanded: boolean): void }).setExpanded(true);
 		const expected = theme.getColorMode() === "truecolor" ? "\x1b[38;2;165;173;203m" : "\x1b[38;5;146m";
+		assert(ensureArray(component.render(width)).join("\n").includes(expected), "collapsed thinking lost its local color after switching themes");
+		(component as unknown as { setExpanded(expanded: boolean): void }).setExpanded(true);
 		assert(ensureArray(component.render(width)).join("\n").includes(expected), "expanded thinking lost its local color after switching themes");
 		assert(theme.getFgAnsi("thinkingText") === lightThinking, "thinking modified the light theme");
 	} finally {
@@ -1621,4 +1509,138 @@ console.log("OK  built-in metadata: constrained sampling and compatibility field
 	console.log("OK  thinking theme: local color follows switches without host mutation");
 }
 assert(theme.getFgAnsi("thinkingText") === nativeThinkingColor, "extension mutated the host thinking color");
+
+// Stale ExtensionContext after /reload or session replacement must never crash rendering.
+{
+	let active = true;
+	const ui = {
+		get theme() { return theme; },
+		setWorkingIndicator() {},
+		setWorkingMessage() {},
+		setWorkingVisible() {},
+	};
+	const throwingCtx = {
+		get hasUI() {
+			if (!active) throw new Error("stale ctx");
+			return true;
+		},
+		get ui() {
+			if (!active) throw new Error("stale ctx");
+			return ui;
+		},
+		cwd,
+	};
+	for (const handler of fakePi.events.get("session_start") ?? []) await handler({}, throwingCtx);
+	const msg = { role: "assistant", provider: "test", model: "test", timestamp: 54321, content: [{ type: "thinking", thinking: "reload safe" }] };
+	const component = new AssistantMessageComponent(msg as never, true);
+	assert(plain(ensureArray(component.render(width))).includes("Thinking..."), "initial thinking render failed");
+	active = false;
+	for (const handler of fakePi.events.get("session_shutdown") ?? []) await handler({}, {});
+	component.invalidate();
+	assert(plain(ensureArray(component.render(100))).includes("Thinking..."), "collapsed thinking failed after stale ctx invalidation");
+	(component as unknown as { setExpanded(expanded: boolean): void }).setExpanded(true);
+	assert(plain(ensureArray(component.render(100))).includes("reload safe"), "expanded thinking failed after stale ctx invalidation");
+	// Restore live theme getter for subsequent checks.
+	for (const handler of fakePi.events.get("session_start") ?? []) await handler({}, { hasUI: true, ui, cwd });
+	console.log("OK  reload safety: stale ExtensionContext never crashes thinking renderers");
+}
+
+// Default-foreground thinking theme ("\x1b[39m") must not corrupt ANSI resets.
+{
+	const defaultTheme = new Theme(
+		{
+			accent: "", border: "", borderAccent: "", borderMuted: "", success: "", error: "", warning: "",
+			muted: "", dim: "", text: "", thinkingText: "", userMessageText: "", customMessageText: "",
+			customMessageLabel: "", toolTitle: "", toolOutput: "", mdHeading: "", mdLink: "", mdLinkUrl: "",
+			mdCode: "", mdCodeBlock: "", mdCodeBlockBorder: "", mdQuote: "", mdQuoteBorder: "", mdHr: "",
+			mdListBullet: "", toolDiffAdded: "", toolDiffRemoved: "", toolDiffContext: "", syntaxComment: "",
+			syntaxKeyword: "", syntaxFunction: "", syntaxVariable: "", syntaxString: "", syntaxNumber: "",
+			syntaxType: "", syntaxOperator: "", syntaxPunctuation: "", thinkingOff: "", thinkingMinimal: "",
+			thinkingLow: "", thinkingMedium: "", thinkingHigh: "", thinkingXhigh: "", bashMode: "",
+		},
+		{
+			selectedBg: "", userMessageBg: "", customMessageBg: "", toolPendingBg: "", toolSuccessBg: "", toolErrorBg: "",
+		},
+		"truecolor",
+	);
+	const restoreUi = {
+		get theme() { return theme; },
+		setWorkingIndicator() {},
+		setWorkingMessage() {},
+		setWorkingVisible() {},
+	};
+	try {
+		for (const handler of fakePi.events.get("session_start") ?? []) {
+			await handler({}, { hasUI: true, cwd, ui: { ...restoreUi, get theme() { return defaultTheme; } } });
+		}
+		const component = new AssistantMessageComponent({
+			role: "assistant", content: [{ type: "thinking", thinking: "default fg thought" }],
+		} as never, false);
+		(component as unknown as { setExpanded(expanded: boolean): void }).setExpanded(true);
+		const rendered = ensureArray(component.render(width)).join("\n");
+		assert(!rendered.includes("\x1b[38;2;165;173;203m"), "default-fg thinkingText leaked recolor over \\x1b[39m resets");
+		assert(plain([rendered]).includes("default fg thought"), "default-fg thinking lost text");
+	} finally {
+		for (const handler of fakePi.events.get("session_start") ?? []) {
+			await handler({}, { hasUI: true, cwd, ui: restoreUi });
+		}
+	}
+	console.log("OK  thinking theme guard: default foreground (\\x1b[39m) does not corrupt resets");
+}
+
+// Streaming thinking reuses ThinkingLabel/ThinkingColor instances with zero message_update listeners.
+{
+	assert(!fakePi.events.has("message_update") && !fakePi.events.has("message_end"), "thinking should not register hot-path message_update/message_end listeners");
+	const msg = {
+		role: "assistant", provider: "test", model: "test", timestamp: 77777,
+		content: [
+			{ type: "thinking", thinking: "第0步分析性能。".repeat(3000) + " TAIL_MARKER" },
+			{ type: "text", text: "body 1" },
+		],
+	};
+	const component = new AssistantMessageComponent(msg as never, true);
+	const firstRegion = (component as unknown as { contentContainer: Container }).contentContainer.children.find((child) => "onMouse" in child) as unknown as { child: Component };
+	const firstLabelLines = firstRegion.child.render(width);
+	assert(plain(ensureArray(firstLabelLines)) === "Thinking...", "collapsed thinking should show only Thinking...");
+	// Updating body text without expanding must reuse the ThinkingLabel instance and cached lines.
+	msg.content[1]!.text = "body 2";
+	component.updateContent(msg as never, true);
+	const secondRegion = (component as unknown as { contentContainer: Container }).contentContainer.children.find((child) => "onMouse" in child) as unknown as { child: Component };
+	assert(firstRegion.child === secondRegion.child && secondRegion.child.render(width) === firstLabelLines, "ThinkingLabel instance or cache was not reused");
+
+	// Expanded thinking must also reuse ThinkingColor across streaming text updates.
+	(component as unknown as { setExpanded(expanded: boolean): void }).setExpanded(true);
+	const expRegion1 = (component as unknown as { contentContainer: Container }).contentContainer.children.find((child) => "onMouse" in child) as unknown as { child: Component };
+	const expLines1 = expRegion1.child.render(width);
+	msg.content[1]!.text = "body 3";
+	component.updateContent(msg as never, true);
+	const expRegion2 = (component as unknown as { contentContainer: Container }).contentContainer.children.find((child) => "onMouse" in child) as unknown as { child: Component };
+	assert(expRegion1.child === expRegion2.child, "ThinkingColor instance was recreated on unrelated content update");
+	assert(expRegion2.child.render(width) === expLines1, "expanded ThinkingColor cache busted on unrelated text delta");
+	console.log("OK  thinking streaming: zero message_update listeners and ThinkingLabel/ThinkingColor reuse");
+}
+
+// Live shell timer tick reuses preview component without rescanning unchanged stdout.
+{
+	const bashDef = resolvedBuiltIn("bash")!;
+	const state: Record<string, unknown> = {};
+	const content = [{ type: "text", text: "line 1\nline 2\nline 3\nline 4\n" }];
+	const details = {};
+	const context = { cwd, isPartial: true, isError: false, executionStarted: true, showImages: false, state, invalidate() {} };
+	bashDef.renderCall!({ command: "sleep 5" }, theme, context as never);
+	const first = bashDef.renderResult!({ content, details }, { expanded: false, isPartial: true }, theme, context as never);
+	const firstLines = first.render(width);
+	// Simulate 1s timer tick with identical content reference
+	const second = bashDef.renderResult!(
+		{ content, details },
+		{ expanded: false, isPartial: true },
+		theme,
+		{ ...context, lastComponent: first } as never,
+	);
+	assert(second === first && second.render(width) === firstLines, "1s shell timer tick rebuilt unchanged live tail");
+	for (const handler of fakePi.events.get("session_start") ?? []) await handler({}, { hasUI: false, cwd });
+	assert(!state.interval, "session_start leaked running shell timer");
+	console.log("OK  shell timer: 1s tick reuses live preview cache and cleans up on session_start");
+}
+
 console.log("\nAll minimal-renderer checks passed.");

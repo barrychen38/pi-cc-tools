@@ -1,34 +1,23 @@
-import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import {
 	AssistantMessageComponent,
 	InteractiveMode,
 	keyText,
 	ToolExecutionComponent,
-	createBashToolDefinition,
-	createEditToolDefinition,
-	createFindToolDefinition,
-	createGrepToolDefinition,
-	createLsToolDefinition,
-	createReadToolDefinition,
-	createWriteToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
-	CombinedAutocompleteProvider,
 	getCapabilities,
-	Editor,
 	Spacer,
 	Text,
-	stripTerminalSequences,
 	truncateToWidth,
+	visibleWidth,
 	wrapTextWithAnsi,
-	type AutocompleteItem,
-	type AutocompleteProvider,
-	type AutocompleteSuggestions,
 	type Component,
 } from "@earendil-works/pi-tui";
 
@@ -54,15 +43,21 @@ type ShellRenderState = {
 	endedAt?: number;
 	interval?: NodeJS.Timeout;
 	durationMs?: number;
+	lastPartialContent?: readonly TextBlock[];
+	lastPartialDetails?: unknown;
+	lastPartialShowImages?: boolean;
+	lastPartialTheme?: Theme;
 };
-
-type DiffRenderer = "plain" | "delta" | "auto";
 
 type SettingsFile = {
 	toolBackground?: "default" | "transparent" | "outlines" | "border";
 	expandedPreviewMaxLines?: number;
-	diffRenderer?: DiffRenderer;
-	diffTheme?: string;
+};
+
+type WriteSnapshot = {
+	existed: boolean;
+	content: string;
+	tooLarge?: boolean;
 };
 
 const EMPTY_TEXT = "";
@@ -72,249 +67,87 @@ const THINKING_TEXT_TRUECOLOR = "\x1b[38;2;165;173;203m";
 const THINKING_TEXT_256COLOR = "\x1b[38;5;146m";
 const GENERIC_RENDERER_PATCH = Symbol.for("pi-cc-tools:minimal-renderer");
 const FIRST_MESSAGE_SPACER_PATCH = Symbol.for("pi-cc-tools:first-message-spacer");
-
-type ThinkingState = { active: boolean };
-type ThinkingRuntime = { states: Map<string, ThinkingState>; theme?: Theme; getTheme?: () => Theme };
-const THINKING_RUNTIME = Symbol.for("pi-cc-tools:thinking-runtime");
-// Prototype patches outlive an extension module on /reload. Their state must
-// live on the same prototype, not in a fresh module-local map/theme closure.
-const assistantPrototype = AssistantMessageComponent.prototype as unknown as Record<PropertyKey, unknown>;
-const thinkingRuntime = (assistantPrototype[THINKING_RUNTIME] ??= {
-	states: new Map<string, ThinkingState>(),
-}) as ThinkingRuntime;
-const thinkingStates = thinkingRuntime.states;
-
-function thinkingMessageKey(message: Record<string, unknown>): string | undefined {
-	const timestamp = message.timestamp;
-	if (typeof timestamp !== "number") return undefined;
-	const provider = typeof message.provider === "string" ? message.provider : "";
-	const model = typeof message.model === "string" ? message.model : "";
-	return `${provider}:${model}:${timestamp}`;
-}
-
 const THINKING_PATCH = Symbol.for("pi-cc-tools:thinking-patch");
-const ASSISTANT_CONTENT_PADDING_PATCH = Symbol.for("pi-cc-tools:assistant-content-padding");
-const SKILL_AUTOCOMPLETE_PATCH = Symbol.for("pi-cc-tools:skill-autocomplete");
-const SKILL_TRIGGER = "$";
-const SKILL_COMMAND_PREFIX = "skill:";
-const SKILL_COMMAND_COLOR = "\x1b[38;5;141m";
-const RESET_FG = "\x1b[39m";
-const SKILL_TOKEN_DELIMITERS = new Set([" ", "\t", "\"", "'", "=", "(", "[", "{"]);
-const SKILL_NAME_PATTERN = /^[A-Za-z0-9._-]*$/;
-const SKILL_TOKEN_PATTERN = /(^|[\s"'=([{])\$([A-Za-z0-9][A-Za-z0-9._-]*)(?=$|[\s.,;:!?，。；：！？)\]}'"])/g;
-const skillNamesForDisplay = new Set<string>();
+const THINKING_PATCH_VERSION = 3;
+const THINKING_RUNTIME = Symbol.for("pi-cc-tools:thinking-runtime");
+const GENERIC_RENDERER_PATCH_VERSION = 6;
 
-type SkillAutocompleteProvider = {
-	commands?: readonly (AutocompleteItem | { name: string; description?: string })[];
+const MAX_LINE_DIFF_CELLS = 250_000;
+const MAX_WRITE_DIFF_BYTES = 512_000;
+const LIVE_TAIL_WINDOW_CHARS = 16_384;
+const MAX_PENDING_WRITE_SNAPSHOTS = 64;
+
+// Matches any control byte except \n (0x0a), \t (0x09), or a complete SGR sequence \x1b[0-9;:]*m.
+// When false, safeResultText() is mathematically guaranteed to be a no-op.
+const UNSAFE_NON_SGR_CHECK = /\x1b(?!\[[0-9;:]*m)|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]/;
+const ANY_CONTROL_CHECK = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
+const STRING_CONTROL_INTRODUCER = /\x1b[\]P_X^]|[\x90\x98\x9d\x9e\x9f]/;
+const TERMINAL_CONTROL_PATTERN =
+	/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|(?:\x1b[P_X^]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|\x1b[ -/]*(?:[0-~]|$)|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const SAFE_SGR_PATTERN = /^\x1b\[[0-9;:]*m$/;
+
+type ThinkingRuntime = {
+	theme?: Theme;
+	getTheme?: () => Theme | undefined;
+	labels?: WeakMap<object, ThinkingLabel>;
+	colorWrappers?: WeakMap<Component, ThinkingColor>;
 };
 
-type EditorPatch = {
-	state?: { lines?: string[]; cursorLine?: number; cursorCol?: number };
-	render: (width: number) => string[];
-};
+// Prototype patches outlive an extension module on /reload. Shared runtime
+// state lives on the prototype so reloaded modules stay connected cleanly.
+const assistantPrototype = AssistantMessageComponent.prototype as unknown as Record<PropertyKey, unknown>;
+const thinkingRuntime = (assistantPrototype[THINKING_RUNTIME] ??= {}) as ThinkingRuntime;
+thinkingRuntime.labels ??= new WeakMap<object, ThinkingLabel>();
+thinkingRuntime.colorWrappers ??= new WeakMap<Component, ThinkingColor>();
 
-function commandName(command: AutocompleteItem | { name: string }): string {
-	return "name" in command ? command.name : command.value;
-}
-
-function isSkillTokenBoundary(text: string, index: number): boolean {
-	return index === 0 || SKILL_TOKEN_DELIMITERS.has(text[index - 1] ?? "");
-}
-
-function skillTriggerContext(textBeforeCursor: string): { text: string; query: string } | undefined {
-	for (let index = textBeforeCursor.length - 1; index >= 0; index--) {
-		if (textBeforeCursor[index] !== SKILL_TRIGGER || !isSkillTokenBoundary(textBeforeCursor, index)) continue;
-		const query = textBeforeCursor.slice(index + 1);
-		if (!SKILL_NAME_PATTERN.test(query)) return undefined;
-		return { text: textBeforeCursor.slice(index), query };
-	}
-	return undefined;
-}
-
-function skillAutocompleteItems(provider: unknown, query: string): AutocompleteItem[] {
-	const commands = (provider as SkillAutocompleteProvider).commands ?? [];
-	const normalizedQuery = query.toLowerCase();
-	const items: AutocompleteItem[] = [];
-	for (const command of commands) {
-		const name = commandName(command);
-		if (!name.startsWith(SKILL_COMMAND_PREFIX)) continue;
-		const skillName = name.slice(SKILL_COMMAND_PREFIX.length);
-		skillNamesForDisplay.add(skillName);
-		if (normalizedQuery && !skillName.toLowerCase().includes(normalizedQuery)) continue;
-		items.push({
-			value: skillName,
-			label: skillName,
-			description: command.description,
-		});
-	}
-	return items.sort((a, b) => a.label.localeCompare(b.label));
-}
-
-function colorKnownSkillTokens(line: string): string {
-	return line.replace(SKILL_TOKEN_PATTERN, (match, prefix: string, skillName: string) => {
-		if (!skillNamesForDisplay.has(skillName)) return match;
-		return `${prefix}${SKILL_COMMAND_COLOR}$${skillName}${RESET_FG}`;
-	});
-}
-
-function stripSkillFrontmatter(content: string): string {
-	return content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
-}
-
-function collectReferencedSkillBlocks(
-	text: string,
-	commands: readonly { name: string; source: string; sourceInfo: { path: string; baseDir?: string } }[],
-): string[] {
-	const skills = new Map<string, { filePath: string; baseDir: string }>();
-	for (const command of commands) {
-		if (command.source !== "skill" || !command.name.startsWith(SKILL_COMMAND_PREFIX)) continue;
-		const skillName = command.name.slice(SKILL_COMMAND_PREFIX.length);
-		skillNamesForDisplay.add(skillName);
-		skills.set(skillName, {
-			filePath: command.sourceInfo.path,
-			baseDir: command.sourceInfo.baseDir ?? dirname(command.sourceInfo.path),
-		});
-	}
-	if (skills.size === 0) return [];
-
-	const blocks: string[] = [];
-	const seen = new Set<string>();
-	for (const match of text.matchAll(SKILL_TOKEN_PATTERN)) {
-		const skillName = match[2];
-		if (!skillName || seen.has(skillName)) continue;
-		const skill = skills.get(skillName);
-		if (!skill) continue;
-		seen.add(skillName);
-		try {
-			const body = stripSkillFrontmatter(readFileSync(skill.filePath, "utf-8")).trim();
-			blocks.push(`<skill name="${skillName}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`);
-		} catch {
-			// Keep the user prompt unchanged if an optional skill file cannot be read.
+function resolveThinkingTheme(): Theme | undefined {
+	try {
+		const live = thinkingRuntime.getTheme?.();
+		if (live) {
+			thinkingRuntime.theme = live;
+			return live;
 		}
+	} catch {
+		// Stale UI context during /reload or session replacement: fall back safely.
 	}
-	return blocks;
+	return thinkingRuntime.theme;
 }
 
-function buildReferencedSkillsSection(
-	text: string,
-	commands: readonly { name: string; source: string; sourceInfo: { path: string; baseDir?: string } }[],
-): string | undefined {
-	const blocks = collectReferencedSkillBlocks(text, commands);
-	if (blocks.length === 0) return undefined;
-	return `The user referenced these skills with $name tokens in their prompt. Apply the matching skill instructions while preserving the user's original wording as the task request.\n\n${blocks.join("\n\n")}`;
+type AssistantUpdateMethod = (this: {
+	hideThinkingBlock?: boolean;
+	hiddenThinkingLabel?: string;
+	outputPad?: number;
+	isStreaming?: boolean;
+	contentContainer?: { children: Component[] };
+}, message: Record<string, unknown>, ...rest: unknown[]) => unknown;
+
+interface ThinkingPatchState {
+	version: number;
+	originalUpdateContent: AssistantUpdateMethod;
+	wrappedUpdateContent: AssistantUpdateMethod;
 }
 
-function createSkillTriggerProvider(current: AutocompleteProvider): AutocompleteProvider {
-	return {
-		triggerCharacters: [SKILL_TRIGGER],
-		getSuggestions(lines, cursorLine, cursorCol, options) {
-			return current.getSuggestions(lines, cursorLine, cursorCol, options);
-		},
-		applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-			return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
-		},
-		shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
-			return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true;
-		},
-	};
+function isThinkingPatchState(value: unknown): value is ThinkingPatchState {
+	if (typeof value !== "object" || value === null) return false;
+	const state = value as Partial<ThinkingPatchState>;
+	return (
+		typeof state.version === "number" &&
+		typeof state.originalUpdateContent === "function" &&
+		typeof state.wrappedUpdateContent === "function"
+	);
 }
 
-function patchSkillAutocomplete(): void {
-	const editorPrototype = Editor.prototype as unknown as Record<PropertyKey, unknown>;
-	const providerPrototype = CombinedAutocompleteProvider.prototype as unknown as Record<PropertyKey, unknown>;
-	if (editorPrototype[SKILL_AUTOCOMPLETE_PATCH]) return;
-
-	editorPrototype.isSlashMenuAllowed = function restoredIsSlashMenuAllowed(this: EditorPatch) {
-		return this.state?.cursorLine === 0;
-	};
-	editorPrototype.isAtStartOfMessage = function restoredIsAtStartOfMessage(this: EditorPatch) {
-		if (this.state?.cursorLine !== 0) return false;
-		const currentLine = this.state?.lines?.[0] ?? "";
-		const beforeCursor = currentLine.slice(0, this.state.cursorCol ?? 0);
-		return beforeCursor.trim() === "" || beforeCursor.trim() === "/";
-	};
-	editorPrototype.isInSlashCommandContext = function restoredIsInSlashCommandContext(this: EditorPatch, textBeforeCursor: string) {
-		return this.state?.cursorLine === 0 && textBeforeCursor.trimStart().startsWith("/");
-	};
-
-	const originalRender = editorPrototype.render as EditorPatch["render"] | undefined;
-	if (typeof originalRender === "function") {
-		editorPrototype.render = function patchedRender(this: EditorPatch, width: number) {
-			return originalRender.call(this, width).map(colorKnownSkillTokens);
-		};
-	}
-
-	const originalGetSuggestions = providerPrototype.getSuggestions as
-		| ((
-			this: unknown,
-			lines: string[],
-			cursorLine: number,
-			cursorCol: number,
-			options: { signal: AbortSignal; force?: boolean },
-		) => Promise<AutocompleteSuggestions | null>)
-		| undefined;
-	if (typeof originalGetSuggestions === "function") {
-		providerPrototype.getSuggestions = async function patchedGetSuggestions(
-			this: unknown,
-			lines: string[],
-			cursorLine: number,
-			cursorCol: number,
-			options: { signal: AbortSignal; force?: boolean },
-		): Promise<AutocompleteSuggestions | null> {
-			const currentLine = lines[cursorLine] ?? "";
-			const context = skillTriggerContext(currentLine.slice(0, cursorCol));
-			if (context) {
-				const items = skillAutocompleteItems(this, context.query);
-				return items.length > 0 ? { items, prefix: context.text } : null;
-			}
-			return originalGetSuggestions.call(this, lines, cursorLine, cursorCol, options);
-		};
-	}
-
-	const originalApplyCompletion = providerPrototype.applyCompletion as
-		| ((
-			this: unknown,
-			lines: string[],
-			cursorLine: number,
-			cursorCol: number,
-			item: AutocompleteItem,
-			prefix: string,
-		) => { lines: string[]; cursorLine: number; cursorCol: number })
-		| undefined;
-	if (typeof originalApplyCompletion === "function") {
-		providerPrototype.applyCompletion = function patchedApplyCompletion(
-			this: unknown,
-			lines: string[],
-			cursorLine: number,
-			cursorCol: number,
-			item: AutocompleteItem,
-			prefix: string,
-		) {
-			if (prefix.startsWith(SKILL_TRIGGER)) {
-				const currentLine = lines[cursorLine] ?? "";
-				const beforePrefix = currentLine.slice(0, cursorCol - prefix.length);
-				const afterCursor = currentLine.slice(cursorCol);
-				const newLines = [...lines];
-				newLines[cursorLine] = `${beforePrefix}$${item.value} ${afterCursor}`;
-				skillNamesForDisplay.add(item.value);
-				return {
-					lines: newLines,
-					cursorLine,
-					cursorCol: beforePrefix.length + item.value.length + 2,
-				};
-			}
-			return originalApplyCompletion.call(this, lines, cursorLine, cursorCol, item, prefix);
-		};
-	}
-
-	editorPrototype[SKILL_AUTOCOMPLETE_PATCH] = true;
-}
-
-function patchAssistantThinkingLabel(): void {
+function patchAssistantThinking(): void {
 	const proto = AssistantMessageComponent.prototype as unknown as Record<PropertyKey, unknown>;
-	if (proto[THINKING_PATCH]) return;
+	const previous = proto[THINKING_PATCH];
+	if (isThinkingPatchState(previous)) {
+		if (proto.updateContent !== previous.wrappedUpdateContent || previous.version === THINKING_PATCH_VERSION) return;
+		proto.updateContent = previous.originalUpdateContent;
+	} else if (previous !== undefined) {
+		return;
+	}
 
-	const original = proto.updateContent as (message: Record<string, unknown>) => void | undefined;
+	const original = proto.updateContent as AssistantUpdateMethod | undefined;
 	if (typeof original !== "function") return;
 
 	const initialized = new WeakSet<object>();
@@ -322,19 +155,40 @@ function patchAssistantThinkingLabel(): void {
 	proto.setExpanded = function (this: { setHideThinkingBlock: (hidden: boolean) => void }, expanded: boolean) {
 		this.setHideThinkingBlock(!expanded);
 	};
-	proto.updateContent = function patchedUpdateContent(this: {
-		hideThinkingBlock?: boolean;
-		hiddenThinkingLabel?: string;
-		contentContainer?: { children: Component[] };
-	}, message: Record<string, unknown>, ...rest: unknown[]) {
-		const state = thinkingStates.get(thinkingMessageKey(message) ?? "");
-		this.hiddenThinkingLabel = "Thinking";
+
+	const wrapped: AssistantUpdateMethod = function patchedUpdateContent(message, ...rest) {
+		this.outputPad = 0;
+		this.hiddenThinkingLabel = "Thinking...";
 		if (!initialized.has(this)) {
 			this.hideThinkingBlock = true;
 			initialized.add(this);
 		}
 		const result = Reflect.apply(original, this, [message, ...rest]);
-		if (!thinkingRuntime.theme || !Array.isArray(message.content)) return result;
+		if (!resolveThinkingTheme() || !Array.isArray(message.content)) return result;
+
+		const regions = this.contentContainer?.children.filter((child) => "child" in child && "onMouse" in child) ?? [];
+		if (regions.length === 0) return result;
+
+		const labels = thinkingRuntime.labels!;
+		const colorWrappers = thinkingRuntime.colorWrappers!;
+		let instanceLabel: ThinkingLabel | undefined;
+		let hasExpanded = false;
+		for (const candidate of regions) {
+			const region = candidate as { child: Component };
+			const hidden = region.child as { text?: unknown } | undefined;
+			// Pi can load a separate pi-tui copy; don't rely on instanceof.
+			if (typeof hidden?.text === "string" && stripAllTerminalControls(hidden.text) === this.hiddenThinkingLabel) {
+				instanceLabel ??= labels.get(this);
+				if (!instanceLabel) {
+					instanceLabel = new ThinkingLabel();
+					labels.set(this, instanceLabel);
+				}
+				region.child = instanceLabel;
+			} else {
+				hasExpanded = true;
+			}
+		}
+		if (!hasExpanded) return result;
 
 		const runs: string[][] = [];
 		let lastWasThinking = false;
@@ -350,85 +204,48 @@ function patchAssistantThinkingLabel(): void {
 			}
 		}
 		const visibleRuns = runs.filter((run) => run.length > 0);
-		const regions = this.contentContainer?.children.filter((child) => "child" in child && "onMouse" in child) ?? [];
+		const streaming = Boolean(this.isStreaming);
 		for (const [index, run] of visibleRuns.entries()) {
 			const region = regions[index] as { child: Component } | undefined;
-			const hidden = region?.child as { text?: unknown } | undefined;
-			// Pi can load a separate pi-tui copy; don't rely on instanceof.
-			if (!region) continue;
-			if (typeof hidden?.text === "string" && stripTerminalSequences(hidden.text) === this.hiddenThinkingLabel) {
-				const active = !!state?.active && index === visibleRuns.length - 1;
-				region.child = new ThinkingPreview(run.join("\n\n"), active);
+			if (!region || region.child === instanceLabel) continue;
+			const rawText = run.length === 1 ? run[0]! : run.join("\n\n");
+			let recolored = colorWrappers.get(region.child);
+			if (!recolored) {
+				recolored = new ThinkingColor(region.child, rawText, streaming);
+				colorWrappers.set(region.child, recolored);
 			} else {
-				region.child = new ThinkingColor(region.child);
+				recolored.setSource(rawText, streaming);
 			}
+			region.child = recolored;
 		}
 		return result;
 	};
-	proto[THINKING_PATCH] = true;
+
+	proto.updateContent = wrapped;
+	Object.defineProperty(proto, THINKING_PATCH, {
+		configurable: true,
+		writable: true,
+		value: {
+			version: THINKING_PATCH_VERSION,
+			originalUpdateContent: original,
+			wrappedUpdateContent: wrapped,
+		} satisfies ThinkingPatchState,
+	});
 }
 
-function patchAssistantContentPadding(): void {
-	const proto = AssistantMessageComponent.prototype as unknown as Record<PropertyKey, unknown>;
-	if (proto[ASSISTANT_CONTENT_PADDING_PATCH]) return;
-
-	const original = proto.updateContent as (message: Record<string, unknown>) => void | undefined;
-	if (typeof original !== "function") return;
-
-	proto.updateContent = function patchedAssistantContentPadding(this: {
-		outputPad?: number;
-	}, message: Record<string, unknown>, ...rest: unknown[]) {
-		// Pi 0.86 wraps thinking blocks in MouseRegion, so clearing padding on
-		// direct children no longer reaches every rendered content component.
-		this.outputPad = 0;
-		return Reflect.apply(original, this, [message, ...rest]);
-	};
-	proto[ASSISTANT_CONTENT_PADDING_PATCH] = true;
-}
-
-// ── caches ──
+// ── settings cache ──
 const settingsCache = new Map<string, SettingsFile>();
-const toolCache = new Map<string, ReturnType<typeof createBuiltInTools>>();
-
-function resetSettingsCache(): void {
-	settingsCache.clear();
-}
-
-function createBuiltInTools(cwd: string) {
-	return {
-		read: createReadToolDefinition(cwd),
-		bash: createBashToolDefinition(cwd),
-		edit: createEditToolDefinition(cwd),
-		write: createWriteToolDefinition(cwd),
-		find: createFindToolDefinition(cwd),
-		grep: createGrepToolDefinition(cwd),
-		ls: createLsToolDefinition(cwd),
-	};
-}
-
-function getBuiltInTools(cwd: string) {
-	let tools = toolCache.get(cwd);
-	if (!tools) {
-		tools = createBuiltInTools(cwd);
-		toolCache.set(cwd, tools);
-	}
-	return tools;
-}
 
 function getHomeDirectory(): string {
 	return process.env.HOME || homedir();
 }
 
-function readSettings(cwd: string): SettingsFile {
-	const key = resolve(cwd);
-	const cached = settingsCache.get(key);
-	if (cached) return cached;
-
+function loadSettingsFromDisk(resolvedCwd: string): SettingsFile {
 	const home = getHomeDirectory();
 	const paths = [
 		join(home, ".pi", "settings.json"),
 		join(home, ".pi", "agent", "settings.json"),
-		join(key, ".pi", "settings.json"),
+		join(resolvedCwd, ".pi", "settings.json"),
 	];
 	const merged: SettingsFile = {};
 	for (const path of paths) {
@@ -440,8 +257,29 @@ function readSettings(cwd: string): SettingsFile {
 			// An invalid optional settings file must not prevent pi from starting.
 		}
 	}
-	settingsCache.set(key, merged);
 	return merged;
+}
+
+function readSettings(cwd: string): SettingsFile {
+	const direct = settingsCache.get(cwd);
+	if (direct) return direct;
+
+	const key = resolve(cwd);
+	const cached = settingsCache.get(key);
+	if (cached) {
+		settingsCache.set(cwd, cached);
+		return cached;
+	}
+
+	const merged = loadSettingsFromDisk(key);
+	settingsCache.set(key, merged);
+	if (cwd !== key) settingsCache.set(cwd, merged);
+	return merged;
+}
+
+function refreshSettingsCache(cwd?: string): void {
+	settingsCache.clear();
+	if (cwd) readSettings(cwd);
 }
 
 function thinkingColor(theme: Theme): string {
@@ -449,31 +287,76 @@ function thinkingColor(theme: Theme): string {
 }
 
 // Recolor only native expanded thinking; keep its Markdown and mouse behavior.
+// Also caches by (sourceText, streaming, width, theme colors) so unchanged expanded
+// thinking does not re-run Markdown layout or replaceAll on every assistant text delta.
 class ThinkingColor implements Component {
+	private sourceText: string;
+	private streaming: boolean;
+	private cachedText?: string;
+	private cachedStreaming?: boolean;
+	private cachedWidth?: number;
 	private sourceLines?: readonly string[];
 	private sourceColor?: string;
 	private color?: string;
-	private cachedLines?: string[];
+	private cachedLines?: readonly string[];
 
-	constructor(private child: Component) {}
+	constructor(private child: Component, sourceText = "", streaming = false) {
+		this.sourceText = sourceText;
+		this.streaming = streaming;
+	}
 
-	render(width: number): string[] {
-		const theme = thinkingRuntime.getTheme?.() ?? thinkingRuntime.theme!;
-		const lines = this.child.render(width);
+	setSource(sourceText: string, streaming: boolean): void {
+		if (sourceText === this.sourceText && streaming === this.streaming) return;
+		this.sourceText = sourceText;
+		this.streaming = streaming;
+		this.cachedLines = undefined;
+		this.sourceLines = undefined;
+	}
+
+	render(width: number): readonly string[] {
+		const theme = resolveThinkingTheme();
+		if (!theme) return this.child.render(width);
 		const sourceColor = theme.getFgAnsi("thinkingText");
 		const color = thinkingColor(theme);
+		if (
+			this.cachedLines &&
+			this.cachedWidth === width &&
+			this.cachedText === this.sourceText &&
+			this.cachedStreaming === this.streaming &&
+			this.sourceColor === sourceColor &&
+			this.color === color
+		) {
+			return this.cachedLines;
+		}
+		const lines = this.child.render(width);
+		// Guard against default-foreground themes ("\x1b[39m") or empty ANSI codes:
+		// replacing them would corrupt resets or inject escapes between every character.
+		if (!sourceColor || sourceColor === "\x1b[39m" || sourceColor === color) {
+			this.sourceLines = lines;
+			this.sourceColor = sourceColor;
+			this.color = color;
+			this.cachedWidth = width;
+			this.cachedText = this.sourceText;
+			this.cachedStreaming = this.streaming;
+			this.cachedLines = lines;
+			return lines;
+		}
 		if (this.sourceLines !== lines || this.sourceColor !== sourceColor || this.color !== color || !this.cachedLines) {
 			this.sourceLines = lines;
 			this.sourceColor = sourceColor;
 			this.color = color;
 			this.cachedLines = lines.map((line) => line.replaceAll(sourceColor, color));
 		}
+		this.cachedWidth = width;
+		this.cachedText = this.sourceText;
+		this.cachedStreaming = this.streaming;
 		return this.cachedLines;
 	}
 
 	invalidate(): void {
 		this.sourceLines = undefined;
 		this.cachedLines = undefined;
+		this.cachedWidth = undefined;
 		this.child.invalidate();
 	}
 }
@@ -485,18 +368,23 @@ function usesTransparentToolShell(cwd: unknown): boolean {
 
 function configureMinimalUi(ctx: ExtensionContext): void {
 	if (!ctx.hasUI) return;
-	thinkingRuntime.theme = ctx.ui.theme;
-	thinkingRuntime.getTheme = () => ctx.ui.theme;
-	ctx.ui.setWorkingIndicator();
-	ctx.ui.setWorkingMessage();
-	ctx.ui.setWorkingVisible(true);
+	const ui = ctx.ui;
+	thinkingRuntime.theme = ui.theme;
+	thinkingRuntime.getTheme = () => ui.theme;
+	ui.setWorkingIndicator();
+	ui.setWorkingMessage();
+	ui.setWorkingVisible(true);
 }
 
 function emptyText(): Text {
 	return toolText(EMPTY_TEXT);
 }
 
-function toolText(value: string): Text {
+function toolText(value: string, lastComponent?: Component): Text {
+	if (lastComponent instanceof Text) {
+		lastComponent.setText(value);
+		return lastComponent;
+	}
 	return new Text(value, 0, 0);
 }
 
@@ -512,19 +400,19 @@ function patchFirstMessageSpacing(): void {
 		message: { role?: unknown; content?: unknown },
 		options?: unknown,
 	) {
-		const textContent = typeof message.content === "string"
-			? message.content
-			: Array.isArray(message.content)
-				? message.content
-					.filter((block): block is { type: "text"; text: string } =>
-						block?.type === "text" && typeof block.text === "string")
-					.map((block) => block.text)
-					.join("")
-				: "";
-		const needsLeadingSpacer =
-			message.role === "user" &&
-			textContent.length > 0 &&
-			this.chatContainer?.children?.length === 0;
+		let needsLeadingSpacer = false;
+		if (message.role === "user" && this.chatContainer?.children?.length === 0) {
+			if (typeof message.content === "string") {
+				needsLeadingSpacer = message.content.length > 0;
+			} else if (Array.isArray(message.content)) {
+				for (const block of message.content) {
+					if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+						needsLeadingSpacer = true;
+						break;
+					}
+				}
+			}
+		}
 		const result = Reflect.apply(original, this, [message, options]);
 		if (needsLeadingSpacer && this.chatContainer?.children) {
 			this.chatContainer.children.unshift(new Spacer(1));
@@ -553,10 +441,26 @@ function numberArg(args: unknown, key: string): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function resolveToolPath(filePath: string, cwd: string): string {
+	let normalized = filePath;
+	if (normalized === "~") {
+		normalized = getHomeDirectory();
+	} else if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) {
+		normalized = join(getHomeDirectory(), normalized.slice(2));
+	} else if (/^file:\/\//.test(normalized)) {
+		try {
+			normalized = fileURLToPath(normalized);
+		} catch {
+			// Preserve raw value if the file URL is malformed.
+		}
+	}
+	return isAbsolute(normalized) ? resolve(normalized) : resolve(cwd, normalized);
+}
+
 function shortPath(cwd: string, value: unknown): string {
 	if (typeof value !== "string" || value.length === 0) return "...";
 
-	const absolute = resolve(cwd, value);
+	const absolute = resolveToolPath(value, cwd);
 	const relativePath = relative(cwd, absolute);
 	if (!relativePath || (!relativePath.startsWith("..") && !isAbsolute(relativePath))) {
 		return relativePath || ".";
@@ -584,17 +488,21 @@ function renderCallLine(
 	const title = theme.fg("toolTitle", theme.bold(safeResultText(label)));
 	summary = safeResultText(summary).replace(/\n/g, " ");
 	const suffix = summary ? ` ${theme.fg("accent", summary)}` : "";
-	return toolText(`${statusDot(context, theme)} ${title}${suffix}${note}`);
+	return toolText(`${statusDot(context, theme)} ${title}${suffix}${note}`, context.lastComponent);
 }
 
 // Tool output is data, not terminal instructions. Keep only SGR styling;
 // consume string controls (including unfinished streaming sequences) as a unit.
-// Pi's stripTerminalSequences also removes colors, so it cannot be used here.
 function safeResultText(text: string): string {
-	return text.replace(
-		/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)|(?:\x1b[P_X^]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)|\x1b[ -/]*(?:[0-~]|$)|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,
-		(sequence) => /^\x1b\[[0-9;:]*m$/.test(sequence) ? sequence : "",
-	);
+	// Fast pure character-class check first (avoids regex lookahead scan on plain text).
+	if (!text || !ANY_CONTROL_CHECK.test(text)) return text;
+	if (!UNSAFE_NON_SGR_CHECK.test(text)) return text;
+	return text.replace(TERMINAL_CONTROL_PATTERN, (sequence) => (SAFE_SGR_PATTERN.test(sequence) ? sequence : ""));
+}
+
+function stripAllTerminalControls(text: string): string {
+	if (!text || !ANY_CONTROL_CHECK.test(text)) return text;
+	return text.replace(TERMINAL_CONTROL_PATTERN, "");
 }
 
 function* textBlocks(result: TextResult): Generator<string> {
@@ -634,25 +542,6 @@ function firstTextLine(result: TextResult): string {
 	return "Tool failed";
 }
 
-function takeLines(text: string, maxLines: number): { text: string; truncated: boolean } {
-	const normalized = text.replace(/\r/g, "").trim();
-	if (!normalized) return { text: EMPTY_TEXT, truncated: false };
-
-	let start = 0;
-	let lineCount = 0;
-	while (lineCount < maxLines) {
-		const newline = normalized.indexOf("\n", start);
-		lineCount++;
-		if (newline < 0) return { text: normalized, truncated: false };
-		start = newline + 1;
-	}
-
-	return {
-		text: `${normalized.slice(0, Math.max(0, start - 1)).trimEnd()}\n…`,
-		truncated: start < normalized.length,
-	};
-}
-
 function outputNotice(result: TextResult): string {
 	const path = stringArg(result.details, "fullOutputPath");
 	const error = stringArg(result.details, "fullOutputError");
@@ -661,12 +550,62 @@ function outputNotice(result: TextResult): string {
 	return "";
 }
 
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+// Pre-clip huge ANSI-styled lines before delegating to pi-tui's truncateToWidth,
+// which otherwise scans to the end of a long non-ANSI run before segmenting.
+function preClipLongLine(line: string, maxCols: number): string {
+	if (maxCols <= 0 || line.length <= maxCols * 4 + 256) return line;
+	let guaranteedWidth = 0;
+	let i = 0;
+	const len = line.length;
+	while (i < len) {
+		const code = line.charCodeAt(i);
+		if (code === 0x1b && i + 1 < len && line.charCodeAt(i + 1) === 0x5b) {
+			// Skip CSI sequence (\x1b[...[@-~]) without cutting inside it.
+			let j = i + 2;
+			while (j < len) {
+				const c = line.charCodeAt(j++);
+				if (c >= 0x40 && c <= 0x7e) break;
+			}
+			i = j;
+			continue;
+		}
+		if (code >= 0x20 && code <= 0x7e) {
+			if (guaranteedWidth > maxCols) return line.slice(0, i + 1);
+			guaranteedWidth += 1;
+		} else if (code >= 0x4e00 && code <= 0x9fff) {
+			if (guaranteedWidth > maxCols) {
+				const next = i + 1 < len ? line.charCodeAt(i + 1) : 0x20;
+				if ((next >= 0x20 && next <= 0x7e) || (next >= 0x4e00 && next <= 0x9fff)) {
+					return line.slice(0, i + 1);
+				}
+			}
+			guaranteedWidth += 2;
+		}
+		i++;
+	}
+	return line;
+}
+
+function fastTruncateToWidth(line: string, maxWidth: number, ellipsis = "…"): string {
+	return truncateToWidth(preClipLongLine(line, maxWidth), maxWidth, ellipsis);
+}
+
 class WidthAwarePreview implements Component {
 	private sourceLines: string[] = [];
 	private cachedWidth: number | undefined;
 	private cachedLines: string[] | undefined;
 
 	setLines(lines: string[]): void {
+		if (sameStringArray(this.sourceLines, lines)) return;
 		this.sourceLines = lines;
 		this.invalidate();
 	}
@@ -674,7 +613,10 @@ class WidthAwarePreview implements Component {
 	render(width: number): string[] {
 		if (this.cachedLines === undefined || this.cachedWidth !== width) {
 			this.cachedWidth = width;
-			this.cachedLines = this.sourceLines.map((line) => truncateToWidth(line.replace(/\t/g, "   "), width, "…"));
+			this.cachedLines = this.sourceLines.map((line) => {
+				const expanded = line.includes("\t") ? line.replace(/\t/g, "   ") : line;
+				return fastTruncateToWidth(expanded, width, "…");
+			});
 		}
 		return this.cachedLines;
 	}
@@ -685,38 +627,28 @@ class WidthAwarePreview implements Component {
 	}
 }
 
-// Wrap before taking the tail: thinking commonly streams as one long paragraph.
-class ThinkingPreview implements Component {
-	private text: string;
+// Collapsed thinking always renders a single static "Thinking..." label without streaming previews.
+class ThinkingLabel implements Component {
 	private cachedWidth?: number;
+	private cachedColorMode?: string;
 	private cachedLines?: string[];
 
-	constructor(text: string, private active: boolean) {
-		this.text = stripTerminalSequences(safeResultText(text))
-			.replace(/\t/g, "   ")
-			.replace(/\*\*([^\n]+?)\*\*/g, "$1");
-	}
-
 	render(width: number): string[] {
-		if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
-		const theme = thinkingRuntime.getTheme?.() ?? thinkingRuntime.theme!;
-		const lines = wrapTextWithAnsi(this.text, Math.max(1, width - 2)).filter((line) => line.trim());
-		const content = this.active ? lines.slice(-COLLAPSED_PREVIEW_LINES) : lines.slice(0, COLLAPSED_PREVIEW_LINES);
-		const output = [theme.italic(`${thinkingColor(theme)}Thinking\x1b[39m`)];
-		if (this.active && lines.length > COLLAPSED_PREVIEW_LINES) output.push(theme.fg("dim", "  …"));
-		output.push(...branchLines(content.map((line) => theme.fg("muted", line)), theme));
-		if (!this.active) {
-			const hidden = lines.length - content.length;
-			const summary = hidden > 0 ? `… +${hidden} line${hidden === 1 ? "" : "s"}${expandHint()}` : "";
-			if (summary) output.push(theme.fg("dim", `  ${summary}`));
+		const theme = resolveThinkingTheme();
+		const colorMode = theme?.getColorMode() ?? "none";
+		if (this.cachedWidth === width && this.cachedColorMode === colorMode && this.cachedLines) {
+			return this.cachedLines;
 		}
+		const raw = theme ? theme.italic(`${thinkingColor(theme)}Thinking...\x1b[39m`) : "Thinking...";
 		this.cachedWidth = width;
-		this.cachedLines = output.map((line) => truncateToWidth(line, width, "…"));
+		this.cachedColorMode = colorMode;
+		this.cachedLines = [truncateToWidth(raw, Math.max(1, width), "…")];
 		return this.cachedLines;
 	}
 
 	invalidate(): void {
 		this.cachedWidth = undefined;
+		this.cachedColorMode = undefined;
 		this.cachedLines = undefined;
 	}
 }
@@ -758,6 +690,35 @@ function previewComponent(lines: string[], context: RenderContext): Component {
 	return component;
 }
 
+function sanitizeTailBlock(raw: string): { text: string; truncated: boolean } {
+	if (!ANY_CONTROL_CHECK.test(raw) || !UNSAFE_NON_SGR_CHECK.test(raw)) return { text: raw, truncated: false };
+	if (raw.length <= LIVE_TAIL_WINDOW_CHARS || STRING_CONTROL_INTRODUCER.test(raw)) {
+		return { text: safeResultText(raw), truncated: false };
+	}
+	// Find a line-aligned slice covering at least COLLAPSED_PREVIEW_LINES + 1 non-empty lines.
+	const floor = raw.length - LIVE_TAIL_WINDOW_CHARS;
+	let end = raw.length;
+	let nonEmpty = 0;
+	let start = floor;
+	while (end > floor) {
+		const nl = raw.lastIndexOf("\n", end - 1);
+		const lineStart = nl < floor ? floor : nl + 1;
+		if (raw.slice(lineStart, end).trim().length > 0) {
+			nonEmpty++;
+			if (nonEmpty > COLLAPSED_PREVIEW_LINES) {
+				start = lineStart;
+				break;
+			}
+		}
+		if (nl < floor) {
+			start = floor;
+			break;
+		}
+		end = nl;
+	}
+	return { text: safeResultText(raw.slice(start)), truncated: start > 0 };
+}
+
 // Count hidden lines without allocating a string array for the entire transcript.
 // For live tails we only need to know whether a fourth line exists.
 function previewTextLines(result: TextResult, tail = false): { preview: string[]; hidden: number } {
@@ -766,8 +727,8 @@ function previewTextLines(result: TextResult, tail = false): { preview: string[]
 	for (let i = 0; i < result.content.length; i++) {
 		const block = result.content[tail ? result.content.length - i - 1 : i];
 		if (block.type !== "text" || typeof block.text !== "string") continue;
-		const text = safeResultText(block.text);
 		if (tail) {
+			const { text, truncated } = sanitizeTailBlock(block.text);
 			for (let end = text.length; end > 0;) {
 				const start = text.lastIndexOf("\n", end - 1) + 1;
 				const line = text.slice(start, end);
@@ -776,13 +737,40 @@ function previewTextLines(result: TextResult, tail = false): { preview: string[]
 				if (preview.length === COLLAPSED_PREVIEW_LINES) return { preview, hidden: 1 };
 				preview.unshift(line);
 			}
+			// If sanitizeTailBlock sliced off earlier output and we already have a full tail, report hidden.
+			if (truncated && preview.length === COLLAPSED_PREVIEW_LINES) {
+				return { preview, hidden: 1 };
+			}
 		} else {
-			const nonempty = /\S[^\n]*/g;
-			while (nonempty.test(text)) {
-				if (++count <= COLLAPSED_PREVIEW_LINES) {
-					const end = nonempty.lastIndex;
-					preview.push(text.slice(text.lastIndexOf("\n", end - 1) + 1, end));
+			const text = safeResultText(block.text);
+			let start = 0;
+			const len = text.length;
+			while (start < len) {
+				const nl = text.indexOf("\n", start);
+				const end = nl < 0 ? len : nl;
+				let hasNonWs = false;
+				for (let p = start; p < end; p++) {
+					const code = text.charCodeAt(p);
+					if (code > 32 && code < 127) {
+						hasNonWs = true;
+						break;
+					}
+					if (code !== 32 && code !== 9 && code !== 13 && !/\s/.test(text[p]!)) {
+						hasNonWs = true;
+						break;
+					}
 				}
+				if (hasNonWs) {
+					if (++count <= COLLAPSED_PREVIEW_LINES) {
+						let trimEnd = end;
+						while (trimEnd > start && (text.charCodeAt(trimEnd - 1) === 32 || text.charCodeAt(trimEnd - 1) === 9 || text.charCodeAt(trimEnd - 1) === 13)) {
+							trimEnd--;
+						}
+						preview.push(text.slice(start, trimEnd));
+					}
+				}
+				if (nl < 0) break;
+				start = nl + 1;
 			}
 		}
 	}
@@ -817,10 +805,6 @@ function liveTailPreview(result: TextResult, theme: Theme, context: RenderContex
 	return lines.length > 0 ? previewComponent(lines, context) : undefined;
 }
 
-function branchBlock(content: string, theme: Theme): string {
-	return branchLines(content.split("\n"), theme).join("\n");
-}
-
 function renderMinimalResult(
 	result: TextResult,
 	expanded: boolean,
@@ -850,28 +834,27 @@ type DiffSummary = { added: number; removed: number; newFile: boolean };
 const WRITE_EDIT_DETAILS_KEY = "piCcTools";
 type WriteEditDetails = {
 	diffSummary?: DiffSummary;
-	renderedDiff?: string;
 };
-const FILE_DIFF_PREVIEW_LINES = 80;
-const DIFF_CONTEXT_LINES = 3;
-const MAX_LINE_DIFF_CELLS = 1_000_000;
-const MAX_DELTA_INPUT_BYTES = 500_000;
-const DELTA_TIMEOUT_MS = 2_000;
-const DELTA_SYNTAX_THEME_ALIASES: Record<string, string> = {
-	"catppuccin-frappe": "Catppuccin Frappe",
-	"catppuccin-latte": "Catppuccin Latte",
-	"catppuccin-macchiato": "Catppuccin Macchiato",
-	"catppuccin-mocha": "Catppuccin Mocha",
-};
-const DELTA_STYLE_ARGS: Record<string, string[]> = {
-	"Catppuccin Macchiato": [
-		"--minus-style=syntax #4c3a4c",
-		"--minus-emph-style=bold syntax #6a485a",
-		"--plus-style=syntax #3e4b4c",
-		"--plus-emph-style=bold syntax #51655a",
-		"--zero-style=syntax",
-	],
-};
+
+const editSummaryCache = new WeakMap<object, DiffSummary | null>();
+
+function countTextLines(text: string): number {
+	if (!text) return 0;
+	let count = 0;
+	const len = text.length;
+	for (let i = 0; i < len; i++) {
+		const code = text.charCodeAt(i);
+		if (code === 10) {
+			count++;
+		} else if (code === 13) {
+			count++;
+			if (i + 1 < len && text.charCodeAt(i + 1) === 10) i++;
+		}
+	}
+	const last = text.charCodeAt(len - 1);
+	if (last !== 10 && last !== 13) count++;
+	return count;
+}
 
 function splitTextLines(text: string): string[] {
 	if (!text) return [];
@@ -883,7 +866,7 @@ function splitTextLines(text: string): string[] {
 function countCommonLines(before: readonly string[], after: readonly string[]): number {
 	if (before.length === 0 || after.length === 0) return 0;
 	// Bound complete-rewrite work; large unmatched middles are summarized as
-	// removed and added instead of making rendering latency quadratic.
+	// removed and added instead of making write latency quadratic.
 	if (before.length * after.length > MAX_LINE_DIFF_CELLS) return 0;
 
 	const columns = after.length + 1;
@@ -892,13 +875,13 @@ function countCommonLines(before: readonly string[], after: readonly string[]): 
 	for (const beforeLine of before) {
 		for (let column = 1; column < columns; column++) {
 			current[column] = beforeLine === after[column - 1]
-				? previous[column - 1] + 1
-				: Math.max(previous[column], current[column - 1]);
+				? previous[column - 1]! + 1
+				: Math.max(previous[column]!, current[column - 1]!);
 		}
 		[previous, current] = [current, previous];
 		current.fill(0);
 	}
-	return previous[after.length];
+	return previous[after.length]!;
 }
 
 function summarizeTextChange(before: string[], after: string[], newFile: boolean): DiffSummary {
@@ -924,197 +907,42 @@ function summarizeTextChange(before: string[], after: string[], newFile: boolean
 
 function summarizeEditResult(result: TextResult): DiffSummary | undefined {
 	if (!result.details || typeof result.details !== "object") return undefined;
+	const cached = editSummaryCache.get(result.details);
+	if (cached !== undefined) return cached ?? undefined;
+
 	const diff = (result.details as { diff?: unknown }).diff;
-	if (typeof diff !== "string") return undefined;
+	if (typeof diff !== "string" || diff.length === 0) {
+		editSummaryCache.set(result.details, null);
+		return undefined;
+	}
 
 	let added = 0;
 	let removed = 0;
-	for (const line of diff.split("\n")) {
-		if (line.startsWith("+")) added++;
-		else if (line.startsWith("-")) removed++;
-	}
-	return { added, removed, newFile: false };
-}
-
-function diffRendererMode(cwd: string): DiffRenderer {
-	const override = process.env.PI_CC_TOOLS_DIFF_RENDERER;
-	if (override === "plain" || override === "delta" || override === "auto") return override;
-	const setting = readSettings(cwd).diffRenderer;
-	return setting === "delta" || setting === "auto" ? setting : "plain";
-}
-
-function formatTextChangeDiff(before: string[], after: string[], newFile: boolean): string | undefined {
-	if (!newFile && before.length === after.length && before.every((line, index) => line === after[index])) {
-		return undefined;
-	}
-
-	const lines: string[] = [];
-	let truncated = false;
-	const push = (line: string) => {
-		if (lines.length < DEFAULT_EXPANDED_LINES) lines.push(line);
-		else truncated = true;
-	};
-	const pushEllipsis = () => {
-		if (lines.at(-1) !== "…") lines.push("…");
-	};
-
-	if (newFile) {
-		for (let index = 0; index < after.length && !truncated; index++) push(`+${index + 1} ${after[index]}`);
-		if (truncated) pushEllipsis();
-		return lines.join("\n");
-	}
-
 	let start = 0;
-	while (start < before.length && start < after.length && before[start] === after[start]) start++;
-
-	let beforeEnd = before.length;
-	let afterEnd = after.length;
-	while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
-		beforeEnd--;
-		afterEnd--;
+	const len = diff.length;
+	while (start < len) {
+		const ch = diff.charCodeAt(start);
+		if (ch === 43) added++; // '+'
+		else if (ch === 45) removed++; // '-'
+		const nl = diff.indexOf("\n", start);
+		if (nl < 0) break;
+		start = nl + 1;
 	}
-
-	const contextStart = Math.max(0, start - DIFF_CONTEXT_LINES);
-	if (contextStart > 0) pushEllipsis();
-	for (let index = contextStart; index < start; index++) push(` ${index + 1} ${before[index]}`);
-	for (let index = start; index < beforeEnd && !truncated; index++) push(`-${index + 1} ${before[index]}`);
-	for (let index = start; index < afterEnd && !truncated; index++) push(`+${index + 1} ${after[index]}`);
-
-	const contextEnd = Math.min(after.length, afterEnd + DIFF_CONTEXT_LINES);
-	for (let index = afterEnd; index < contextEnd && !truncated; index++) push(` ${index + 1} ${after[index]}`);
-	if (contextEnd < after.length || truncated) pushEllipsis();
-	return lines.join("\n");
+	const summary: DiffSummary = { added, removed, newFile: false };
+	editSummaryCache.set(result.details, summary);
+	return summary;
 }
 
-function formatUnifiedPatch(path: string, before: string[], after: string[], newFile: boolean): string | undefined {
-	if (!newFile && before.length === after.length && before.every((line, index) => line === after[index])) {
-		return undefined;
-	}
-
-	if (newFile) {
-		return [
-			"--- /dev/null",
-			`+++ b/${path}`,
-			`@@ -0,0 +1,${after.length} @@`,
-			...after.map((line) => `+${line}`),
-		].join("\n");
-	}
-
-	let start = 0;
-	while (start < before.length && start < after.length && before[start] === after[start]) start++;
-
-	let beforeEnd = before.length;
-	let afterEnd = after.length;
-	while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
-		beforeEnd--;
-		afterEnd--;
-	}
-
-	const contextStart = Math.max(0, start - DIFF_CONTEXT_LINES);
-	const beforeContextEnd = Math.min(before.length, beforeEnd + DIFF_CONTEXT_LINES);
-	const afterContextEnd = Math.min(after.length, afterEnd + DIFF_CONTEXT_LINES);
-	const oldStart = contextStart + 1;
-	const newStart = contextStart + 1;
-	const oldCount = Math.max(0, beforeContextEnd - contextStart);
-	const newCount = Math.max(0, afterContextEnd - contextStart);
-	const lines = [
-		`--- a/${path}`,
-		`+++ b/${path}`,
-		`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
-	];
-	for (let index = contextStart; index < start; index++) lines.push(` ${before[index]}`);
-	for (let index = start; index < beforeEnd; index++) lines.push(`-${before[index]}`);
-	for (let index = start; index < afterEnd; index++) lines.push(`+${after[index]}`);
-	for (let index = afterEnd; index < afterContextEnd; index++) lines.push(` ${after[index]}`);
-	return lines.join("\n");
-}
-
-function deltaSyntaxTheme(cwd: string): string | undefined {
-	const themeName = readSettings(cwd).diffTheme;
-	if (!themeName) return undefined;
-	return DELTA_SYNTAX_THEME_ALIASES[themeName] ?? themeName;
-}
-
-function deltaStyleArgs(syntaxTheme: string | undefined): string[] {
-	return syntaxTheme ? DELTA_STYLE_ARGS[syntaxTheme] ?? [] : [];
-}
-
-function compactDeltaOutput(output: string): string | undefined {
-	const compact = output.trim();
-	return compact ? compact : undefined;
-}
-
-function renderDeltaPatch(patch: string, cwd: string): Promise<string | undefined> {
-	if (diffRendererMode(cwd) === "plain" || Buffer.byteLength(patch, "utf8") > MAX_DELTA_INPUT_BYTES) {
-		return Promise.resolve(undefined);
-	}
-
-	const syntaxTheme = deltaSyntaxTheme(cwd);
-	const args = [
-		"--no-gitconfig",
-		"--paging=never",
-		"--file-style=omit",
-		"--hunk-header-style=omit",
-		"--keep-plus-minus-markers",
-		"--width=variable",
-		...(syntaxTheme ? [`--syntax-theme=${syntaxTheme}`] : []),
-		...deltaStyleArgs(syntaxTheme),
-	];
-
-	return new Promise((resolveDelta) => {
-		const child = spawn("delta", args, {
-			cwd,
-			env: { ...process.env, NO_COLOR: undefined },
-			stdio: ["pipe", "pipe", "ignore"],
-		});
-		let output = "";
-		let settled = false;
-		const finish = (value: string | undefined) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timeout);
-			resolveDelta(value);
-		};
-		const timeout = setTimeout(() => {
-			child.kill();
-			finish(undefined);
-		}, DELTA_TIMEOUT_MS);
-		(child as unknown as { unref?: () => void }).unref?.();
-		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk) => {
-			output += chunk;
-		});
-		child.stdout.on("error", () => finish(undefined));
-		child.stdin.on("error", () => undefined);
-		child.on("error", () => finish(undefined));
-		child.on("close", (code) => finish(code === 0 ? compactDeltaOutput(output) : undefined));
-		child.stdin.end(patch);
-	});
-}
-
-function extractPatch(result: TextResult): string | undefined {
-	const details = result.details && typeof result.details === "object"
-		? result.details as { patch?: unknown }
-		: undefined;
-	return typeof details?.patch === "string" && details.patch.trim() ? details.patch : undefined;
-}
-
-async function renderDeltaForPatch(patch: string | undefined, cwd: string): Promise<string | undefined> {
-	return patch ? renderDeltaPatch(patch, cwd) : undefined;
-}
-
-function attachDiffSummary(result: TextResult, summary: DiffSummary, diff?: string, renderedDiff?: string): void {
-	const details = result.details && typeof result.details === "object" && !Array.isArray(result.details)
-		? result.details as Record<string, unknown>
+function withDiffSummary(existingDetails: unknown, summary: DiffSummary): Record<string, unknown> {
+	const base = existingDetails && typeof existingDetails === "object" && !Array.isArray(existingDetails)
+		? { ...(existingDetails as Record<string, unknown>) }
 		: {};
-	const previous = details[WRITE_EDIT_DETAILS_KEY];
+	const previous = base[WRITE_EDIT_DETAILS_KEY];
 	const extensionDetails: WriteEditDetails = previous && typeof previous === "object" && !Array.isArray(previous)
 		? { ...(previous as WriteEditDetails), diffSummary: summary }
 		: { diffSummary: summary };
-	if (renderedDiff) extensionDetails.renderedDiff = renderedDiff;
-	details[WRITE_EDIT_DETAILS_KEY] = extensionDetails;
-	if (diff) details.diff = diff;
-	(result as { details?: unknown }).details = details;
+	base[WRITE_EDIT_DETAILS_KEY] = extensionDetails;
+	return base;
 }
 
 function diffSummaryLine(summary: DiffSummary | undefined, theme: Theme): string | undefined {
@@ -1128,34 +956,6 @@ function diffSummaryLine(summary: DiffSummary | undefined, theme: Theme): string
 	return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
-function editDiff(result: TextResult): string | undefined {
-	const details = result.details && typeof result.details === "object"
-		? result.details as { diff?: unknown }
-		: undefined;
-	return typeof details?.diff === "string" && details.diff.trim() ? details.diff : undefined;
-}
-
-function renderedDiff(result: TextResult): string | undefined {
-	if (!result.details || typeof result.details !== "object" || Array.isArray(result.details)) return undefined;
-	const extensionDetails = (result.details as Record<string, unknown>)[WRITE_EDIT_DETAILS_KEY];
-	return extensionDetails && typeof extensionDetails === "object" && !Array.isArray(extensionDetails)
-		? (extensionDetails as WriteEditDetails).renderedDiff
-		: undefined;
-}
-
-function colorDiffText(diff: string, theme: Theme, maxLines: number): string {
-	const limited = takeLines(diff, maxLines).text;
-	return limited
-		.split("\n")
-		.map((line) => {
-			if (line.startsWith("+")) return theme.fg("success", line);
-			if (line.startsWith("-")) return theme.fg("error", line);
-			if (line.startsWith("@") || line === "…") return theme.fg("muted", line);
-			return theme.fg("toolOutput", line);
-		})
-		.join("\n");
-}
-
 function writeEditSummary(result: TextResult): DiffSummary | undefined {
 	if (!result.details || typeof result.details !== "object" || Array.isArray(result.details)) return undefined;
 	const extensionDetails = (result.details as Record<string, unknown>)[WRITE_EDIT_DETAILS_KEY];
@@ -1164,32 +964,200 @@ function writeEditSummary(result: TextResult): DiffSummary | undefined {
 		: undefined;
 }
 
+type FileChangeRenderState = {
+	callLine?: FileChangeCallLine;
+};
+
+const pathGraphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function takePrefixByWidth(text: string, maxWidth: number): string {
+	if (maxWidth <= 0) return "";
+	let result = "";
+	let width = 0;
+	for (const { segment } of pathGraphemeSegmenter.segment(text)) {
+		const w = visibleWidth(segment);
+		if (width + w > maxWidth) break;
+		result += segment;
+		width += w;
+	}
+	return result;
+}
+
+function takeSuffixByWidth(text: string, maxWidth: number): string {
+	if (maxWidth <= 0) return "";
+	const segments: string[] = [];
+	for (const { segment } of pathGraphemeSegmenter.segment(text)) segments.push(segment);
+	let width = 0;
+	let start = segments.length;
+	for (let i = segments.length - 1; i >= 0; i--) {
+		const w = visibleWidth(segments[i]!);
+		if (width + w > maxWidth) break;
+		width += w;
+		start = i;
+	}
+	return segments.slice(start).join("");
+}
+
+function middleTruncateText(text: string, maxWidth: number): string {
+	if (maxWidth <= 0) return "";
+	if (maxWidth === 1) return "…";
+	const bodyBudget = maxWidth - 1;
+	const headBudget = Math.floor(bodyBudget / 2);
+	const tailBudget = bodyBudget - headBudget;
+	return `${takePrefixByWidth(text, headBudget)}…${takeSuffixByWidth(text, tailBudget)}`;
+}
+
+// Truncates long file paths to fit on one row while preserving the filename and (+N -N) summary.
+function truncatePathToWidth(path: string, maxWidth: number): string {
+	if (maxWidth <= 0) return "";
+	if (visibleWidth(path) <= maxWidth) return path;
+	if (maxWidth === 1) return "…";
+
+	const lastSlash = path.lastIndexOf("/");
+	if (lastSlash >= 0) {
+		const basename = path.slice(lastSlash + 1);
+		const tailWidth = visibleWidth(basename) + 1;
+		if (tailWidth + 1 <= maxWidth) {
+			let suffixStart = lastSlash;
+			while (suffixStart > 0) {
+				const prevSlash = path.lastIndexOf("/", suffixStart - 1);
+				if (prevSlash < 0) break;
+				if (visibleWidth(path.slice(prevSlash)) + 1 > maxWidth) break;
+				suffixStart = prevSlash;
+			}
+			const suffix = path.slice(suffixStart);
+			const leftover = maxWidth - visibleWidth(suffix) - 1;
+			const firstSlash = path.indexOf("/");
+			if (firstSlash >= 0 && firstSlash < suffixStart && leftover > 0) {
+				const leading = path.slice(0, firstSlash + 1);
+				if (visibleWidth(leading) <= leftover) {
+					return `${leading}…${suffix}`;
+				}
+			}
+			return `…${suffix}`;
+		}
+		if (maxWidth >= 10) {
+			return `…/${middleTruncateText(basename, maxWidth - 2)}`;
+		}
+		return middleTruncateText(basename, maxWidth);
+	}
+
+	return middleTruncateText(path, maxWidth);
+}
+
+function sameDiffSummary(a: DiffSummary | undefined, b: DiffSummary | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	return a.added === b.added && a.removed === b.removed && a.newFile === b.newFile;
+}
+
+class FileChangeCallLine implements Component {
+	private dot = "";
+	private label = "";
+	private path = "";
+	private theme?: Theme;
+	private summary?: DiffSummary;
+	private cachedWidth?: number;
+	private cachedLines?: string[];
+
+	setCall(dot: string, label: string, path: string, theme: Theme): void {
+		if (this.dot === dot && this.label === label && this.path === path && this.theme === theme) return;
+		this.dot = dot;
+		this.label = label;
+		this.path = path;
+		this.theme = theme;
+		this.invalidate();
+	}
+
+	setSummary(summary: DiffSummary | undefined): void {
+		if (sameDiffSummary(this.summary, summary)) return;
+		this.summary = summary;
+		this.invalidate();
+	}
+
+	render(width: number): string[] {
+		if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
+		const safeWidth = Math.max(1, width);
+		const theme = this.theme!;
+		const prefix = `${this.dot} ${theme.fg("toolTitle", theme.bold(this.label))}`;
+		const summaryText = diffSummaryLine(this.summary, theme);
+		const suffix = summaryText ? ` ${theme.fg("dim", "(")}${summaryText}${theme.fg("dim", ")")}` : "";
+		const prefixWidth = visibleWidth(prefix);
+		const suffixWidth = suffix ? visibleWidth(suffix) : 0;
+		const pathBudget = safeWidth - prefixWidth - 1 - suffixWidth;
+
+		let line: string;
+		if (pathBudget >= 1) {
+			const clippedPath = truncatePathToWidth(this.path, pathBudget);
+			line = `${prefix} ${theme.fg("accent", clippedPath)}${suffix}`;
+		} else {
+			line = fastTruncateToWidth(`${prefix} ${theme.fg("accent", this.path)}${suffix}`, safeWidth, "…");
+		}
+		if (visibleWidth(line) > safeWidth) {
+			line = fastTruncateToWidth(line, safeWidth, "…");
+		}
+
+		this.cachedWidth = width;
+		this.cachedLines = [line];
+		return this.cachedLines;
+	}
+
+	invalidate(): void {
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
+	}
+}
+
+function fileChangeState(context: RenderContext): FileChangeRenderState {
+	context.state ??= {};
+	return context.state as FileChangeRenderState;
+}
+
+function renderFileChangeCall(label: string, args: unknown, theme: Theme, context: RenderContext): Component {
+	const state = fileChangeState(context);
+	const component = context.lastComponent instanceof FileChangeCallLine
+		? context.lastComponent
+		: state.callLine instanceof FileChangeCallLine
+			? state.callLine
+			: new FileChangeCallLine();
+	state.callLine = component;
+	const fp = stripAllTerminalControls(shortPath(context.cwd, stringArg(args, "path")))
+		.replace(/\r/g, "")
+		.replace(/\n/g, " ")
+		.replace(/\t/g, "   ");
+	component.setCall(statusDot(context, theme), label, fp, theme);
+	if (context.isPartial || context.isError) component.setSummary(undefined);
+	return component;
+}
+
 function renderWriteEditResult(
 	result: TextResult,
 	options: { expanded: boolean },
 	theme: Theme,
 	context: RenderContext,
 ): Component {
-	if (context.isPartial) return emptyText();
-
-	if (context.isError) return renderMinimalResult(result, options.expanded, theme, context);
-	const summary = writeEditSummary(result);
-	const diff = renderedDiff(result) ?? editDiff(result);
-	if (diff) {
-		const maxLines = options.expanded ? expandedLimit(context.cwd) : FILE_DIFF_PREVIEW_LINES;
-		const safeDiff = safeResultText(diff);
-		const diffOutput = renderedDiff(result) ? takeLines(safeDiff, maxLines).text : colorDiffText(safeDiff, theme, maxLines);
-		const output = [diffSummaryLine(summary, theme), diffOutput].filter(Boolean).join("\n");
-		return boundedPreview(branchLines(output.split("\n"), theme), [], options.expanded, theme, context, summary ? 1 : 0);
+	const state = fileChangeState(context);
+	if (context.isPartial) {
+		state.callLine?.setSummary(undefined);
+		return emptyText();
+	}
+	if (context.isError) {
+		state.callLine?.setSummary(undefined);
+		return renderMinimalResult(result, options.expanded, theme, context);
 	}
 
-	if (!options.expanded) {
-		const line = diffSummaryLine(summary, theme);
-		if (!line) return renderMinimalResult(result, options.expanded, theme, context);
-		return toolText(branchBlock(line, theme));
+	const summary = writeEditSummary(result) ?? summarizeEditResult(result);
+	const line = diffSummaryLine(summary, theme);
+	if (line) {
+		if (state.callLine) {
+			state.callLine.setSummary(summary);
+			return emptyText();
+		}
+		return previewComponent(branchLines([line], theme), context);
 	}
 
-	return renderMinimalResult(result, true, theme, context);
+	state.callLine?.setSummary(undefined);
+	return renderMinimalResult(result, options.expanded, theme, context);
 }
 
 function renderBuiltinResult(
@@ -1225,20 +1193,45 @@ function renderShellResult(
 	if (!context.isPartial) state.durationMs = context.durationMs;
 	if (state.startedAt !== undefined && context.isPartial && !context.isError && state.endedAt === undefined && state.interval === undefined) {
 		state.interval = setInterval(() => context.invalidate?.(), 1_000);
+		state.interval.unref?.();
 		runningShellTimers.add(state);
 	}
 	if (state.startedAt !== undefined && (!context.isPartial || context.isError)) {
 		state.endedAt ??= Date.now();
 		stopShellTimer(state);
 	}
-	return renderBuiltinResult(result, options, theme, context);
+	// On 1s elapsed-timer ticks, reuse the live preview component without rescanning unchanged stdout.
+	if (
+		context.isPartial &&
+		!context.isError &&
+		context.lastComponent instanceof WidthAwarePreview &&
+		state.lastPartialContent === result.content &&
+		state.lastPartialDetails === result.details &&
+		state.lastPartialShowImages === context.showImages &&
+		state.lastPartialTheme === theme
+	) {
+		return context.lastComponent;
+	}
+	const component = renderBuiltinResult(result, options, theme, context);
+	if (context.isPartial && !context.isError) {
+		state.lastPartialContent = result.content;
+		state.lastPartialDetails = result.details;
+		state.lastPartialShowImages = context.showImages;
+		state.lastPartialTheme = theme;
+	} else {
+		state.lastPartialContent = undefined;
+		state.lastPartialDetails = undefined;
+		state.lastPartialShowImages = undefined;
+		state.lastPartialTheme = undefined;
+	}
+	return component;
 }
 
 function genericLabel(name: string): string {
 	if (/^mcp(?:__|:|[-_])/.test(name)) return "MCP";
 	const words = name.replace(/[_-]+/g, " ").trim();
 	if (!words) return "Tool";
-	return words[0].toUpperCase() + words.slice(1);
+	return words[0]!.toUpperCase() + words.slice(1);
 }
 
 function genericSummary(args: unknown): string {
@@ -1291,10 +1284,11 @@ function isCodemodeCall(value: unknown): value is CodemodeCall {
 	if (!value || typeof value !== "object") return false;
 	const call = value as Record<string, unknown>;
 	return typeof call.id === "string" && typeof call.name === "string" && typeof call.args === "string"
-		&& typeof call.status === "string" && ["running", "ok", "error", "cancelled"].includes(call.status)
+		&& typeof call.status === "string"
+		&& (call.status === "running" || call.status === "ok" || call.status === "error" || call.status === "cancelled")
 		&& (call.error === undefined || typeof call.error === "string")
-		&& [call.durationMs, call.cost].every((number) => number === undefined
-			|| (typeof number === "number" && Number.isFinite(number) && number >= 0));
+		&& (call.durationMs === undefined || (typeof call.durationMs === "number" && Number.isFinite(call.durationMs) && call.durationMs >= 0))
+		&& (call.cost === undefined || (typeof call.cost === "number" && Number.isFinite(call.cost) && call.cost >= 0));
 }
 
 function expandedLimit(cwd: string): number {
@@ -1313,8 +1307,18 @@ class BoundedPreview implements Component {
 	private cachedLines?: string[];
 
 	setLines(lines: string[], footer: string[], limit: number | undefined, theme: Theme): void {
-		this.lines = lines.map((line) => line.replace(/\t/g, "   "));
-		this.footer = footer.map((line) => line.replace(/\t/g, "   "));
+		const normalizedLines = lines.map((line) => (line.includes("\t") ? line.replace(/\t/g, "   ") : line));
+		const normalizedFooter = footer.map((line) => (line.includes("\t") ? line.replace(/\t/g, "   ") : line));
+		if (
+			this.limit === limit &&
+			this.theme === theme &&
+			sameStringArray(this.lines, normalizedLines) &&
+			sameStringArray(this.footer, normalizedFooter)
+		) {
+			return;
+		}
+		this.lines = normalizedLines;
+		this.footer = normalizedFooter;
 		this.limit = limit;
 		this.theme = theme;
 		this.invalidate();
@@ -1322,33 +1326,50 @@ class BoundedPreview implements Component {
 
 	render(width: number): string[] {
 		if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
-		const shown: string[] = [];
+		const safeWidth = Math.max(1, width);
+		const output: string[] = [];
 		let hidden = false;
+
 		if (this.limit === undefined) {
-			shown.push(...this.lines);
+			for (const line of this.lines) output.push(fastTruncateToWidth(line, safeWidth, "…"));
+			for (const line of this.footer) output.push(fastTruncateToWidth(line, safeWidth, "…"));
 		} else {
-			for (const [index, line] of this.lines.entries()) {
-				const remaining = this.limit - shown.length;
-				if (line.length * 2 <= width && !line.includes("\n")) {
-					shown.push(line);
-					if (shown.length < this.limit) continue;
+			const fastCheckMaxLen = safeWidth * 4 + 256;
+			for (let index = 0; index < this.lines.length; index++) {
+				const line = this.lines[index]!;
+				const remaining = this.limit - output.length;
+				if (
+					!line.includes("\n") &&
+					(line.length * 2 <= safeWidth || (line.length <= fastCheckMaxLen && visibleWidth(line) <= safeWidth))
+				) {
+					output.push(line);
+					if (output.length < this.limit) continue;
 					hidden = index < this.lines.length - 1;
 					break;
 				}
 				// One extra row detects overflow without laying out the entire output.
-				const prefix = truncateToWidth(line, Math.max(1, width) * (remaining + 1), "");
-				const wrapped = wrapTextWithAnsi(prefix, Math.max(1, width));
-				shown.push(...wrapped.slice(0, remaining));
+				const prefix = fastTruncateToWidth(line, safeWidth * (remaining + 1), "");
+				const wrapped = wrapTextWithAnsi(prefix, safeWidth);
+				const take = Math.min(remaining, wrapped.length);
+				for (let j = 0; j < take; j++) {
+					const row = wrapped[j]!;
+					output.push(safeWidth < 2 ? truncateToWidth(row, safeWidth, "…") : row);
+				}
 				hidden = prefix !== line || wrapped.length > remaining;
-				if (hidden || shown.length === this.limit) {
+				if (hidden || output.length === this.limit) {
 					hidden ||= index < this.lines.length - 1;
 					break;
 				}
 			}
+			if (hidden) output.push(fastTruncateToWidth(this.theme!.fg("dim", "  … more lines (preview limit)"), safeWidth, "…"));
+			for (const line of this.footer) {
+				for (const row of wrapTextWithAnsi(line, safeWidth)) {
+					output.push(safeWidth < 2 ? truncateToWidth(row, safeWidth, "…") : row);
+				}
+			}
 		}
-		const hint = hidden ? [this.theme!.fg("dim", "  … more lines (preview limit)")] : [];
-		const footer = this.limit === undefined ? this.footer : this.footer.flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width)));
-		this.cachedLines = [...shown, ...hint, ...footer].map((line) => truncateToWidth(line, width, "…"));
+
+		this.cachedLines = output;
 		this.cachedWidth = width;
 		return this.cachedLines;
 	}
@@ -1365,19 +1386,32 @@ function boundedPreview(lines: string[], footer: string[], expanded: boolean, th
 	return component;
 }
 
+function firstCodemodeSummaryLine(rawCode: string): string {
+	let start = 0;
+	const len = rawCode.length;
+	while (start < len) {
+		const nl = rawCode.indexOf("\n", start);
+		const end = nl < 0 ? len : nl;
+		const line = rawCode.slice(start, end);
+		if (line.trim() && !/^\s*\/\/\s*@options:/.test(line)) {
+			return stripAllTerminalControls(line).replace(/\r/g, "").replace(/\t/g, "   ");
+		}
+		if (nl < 0) break;
+		start = nl + 1;
+	}
+	return "";
+}
+
 function renderCodemodeCall(args: unknown, theme: Theme, context: RenderContext): Component {
-	const code = stripTerminalSequences(safeResultText(stringArg(args, "code"))).replace(/\r/g, "").replace(/\t/g, "   ");
+	const rawCode = stringArg(args, "code");
 	const title = `${statusDot(context, theme)} ${theme.fg("toolTitle", theme.bold("Codemode"))}`;
 	if (!context.expanded) {
-		let summary = "";
-		for (const [line] of code.matchAll(/[^\n]+/g)) {
-			if (!line.trim() || /^\s*\/\/\s*@options:/.test(line)) continue;
-			summary = line;
-			break;
-		}
+		const summary = firstCodemodeSummaryLine(rawCode);
 		return boundedPreview([`${title}${summary ? ` ${theme.fg("accent", oneLine(summary))}` : ""}`], [], false, theme, context);
 	}
-	return boundedPreview([title, ...branchLines(code.trimEnd().split("\n", expandedLimit(context.cwd) + 1).map((line) => theme.fg("muted", line)), theme)], [], true, theme, context);
+	const limit = expandedLimit(context.cwd) + 1;
+	const code = stripAllTerminalControls(rawCode).replace(/\r/g, "").replace(/\t/g, "   ");
+	return boundedPreview([title, ...branchLines(code.trimEnd().split("\n", limit).map((line) => theme.fg("muted", line)), theme)], [], true, theme, context);
 }
 
 function formatCost(cost: number): string {
@@ -1387,7 +1421,7 @@ function formatCost(cost: number): string {
 function codemodeCallLine(call: CodemodeCall, expanded: boolean, theme: Theme, remaining: number): string[] {
 	const color = call.status === "error" ? "error" : call.status === "ok" ? "success" : "muted";
 	const icon = call.status === "running" ? "○" : call.status === "cancelled" ? "⊘" : "●";
-	const args = stripTerminalSequences(safeResultText(call.args));
+	const args = stripAllTerminalControls(call.args);
 	const duration = call.durationMs === undefined ? "" : ` ${theme.fg("dim", formatDuration(call.durationMs))}`;
 	const cost = call.cost === undefined ? "" : ` ${theme.fg("dim", formatCost(call.cost))}`;
 	const suffix = `${duration}${cost}`;
@@ -1396,16 +1430,64 @@ function codemodeCallLine(call: CodemodeCall, expanded: boolean, theme: Theme, r
 	return [line, ...error];
 }
 
+function collectCodemodeOutputLines(output: TextResult, maxLines: number): string[] {
+	const lines: string[] = [];
+	if (maxLines <= 0) return lines;
+	for (const block of textBlocks(output)) {
+		let start = 0;
+		const len = block.length;
+		while (start < len && lines.length < maxLines) {
+			const nl = block.indexOf("\n", start);
+			const end = nl < 0 ? len : nl;
+			if (end > start) {
+				lines.push(block.slice(start, end));
+			}
+			if (nl < 0) break;
+			start = nl + 1;
+		}
+		if (lines.length >= maxLines) break;
+	}
+	return lines;
+}
+
 function renderCodemodeResult(result: TextResult, options: { expanded: boolean }, theme: Theme, context: RenderContext): Component {
 	const details = result.details && typeof result.details === "object" ? result.details as Record<string, unknown> : {};
-	const calls = Array.isArray(details.calls) ? details.calls.filter(isCodemodeCall) : [];
+	const rawCalls = Array.isArray(details.calls) ? details.calls : [];
 	const limit = expandedLimit(context.cwd);
-	const shown = options.expanded ? calls.slice(0, limit + 1) : calls.slice(-COLLAPSED_PREVIEW_LINES);
+
+	// Single pass over calls for validation, preview selection, and summary counts/costs.
+	let totalCalls = 0;
+	let errorCount = 0;
+	let cancelledCount = 0;
+	let runningCount = 0;
+	let totalCost = 0;
+	let hasCost = false;
+	const shown: CodemodeCall[] = [];
+	for (const raw of rawCalls) {
+		if (!isCodemodeCall(raw)) continue;
+		totalCalls++;
+		if (raw.status === "error") errorCount++;
+		else if (raw.status === "cancelled") cancelledCount++;
+		else if (raw.status === "running") runningCount++;
+		if (raw.cost !== undefined) {
+			hasCost = true;
+			totalCost += raw.cost;
+		}
+		if (options.expanded) {
+			if (shown.length < limit + 1) shown.push(raw);
+		} else {
+			shown.push(raw);
+			if (shown.length > COLLAPSED_PREVIEW_LINES) shown.shift();
+		}
+	}
+
 	const lines: string[] = [];
-	if (!options.expanded && shown.length < calls.length) lines.push(theme.fg("dim", `  … +${calls.length - shown.length} calls${expandHint()}`));
+	if (!options.expanded && shown.length < totalCalls) {
+		lines.push(theme.fg("dim", `  … +${totalCalls - shown.length} calls${expandHint()}`));
+	}
 	for (const call of shown) {
 		if (options.expanded && lines.length > limit) break;
-		const rows = codemodeCallLine(call, options.expanded, theme, limit - lines.length);
+		const rows = codemodeCallLine(call, options.expanded, theme, Math.max(1, limit - lines.length));
 		for (const line of branchLines(rows, theme)) lines.push(line);
 	}
 
@@ -1421,28 +1503,26 @@ function renderCodemodeResult(result: TextResult, options: { expanded: boolean }
 			const index = header ? text.lastIndexOf(marker) : -1;
 			const error = index >= 0 && (index === 0 || text[index - 1] === "\n") ? text.slice(index + marker.length) : text;
 			lines.push(...branchLines([theme.fg("error", firstTextLine({ content: [{ type: "text", text: error }] }))], theme));
+		} else if (options.expanded) {
+			const preview = collectCodemodeOutputLines(output, limit - lines.length + 2);
+			const color = context.isError ? "error" : "toolOutput";
+			lines.push(...branchLines(preview.map((line) => theme.fg(color, line)), theme));
 		} else {
-			const { preview, hidden } = options.expanded
-				? { preview: Array.from(textBlocks(output)).join("\n").split(/\n+/, limit - lines.length + 2), hidden: 0 }
-				: previewTextLines(output);
-			lines.push(...branchLines(preview.filter(Boolean).map((line) => theme.fg(context.isError ? "error" : options.expanded ? "toolOutput" : "muted", line)), theme));
+			const { preview, hidden } = previewTextLines(output);
+			const color = context.isError ? "error" : "muted";
+			lines.push(...branchLines(preview.filter(Boolean).map((line) => theme.fg(color, line)), theme));
 			if (hidden) lines.push(theme.fg("dim", `  … +${hidden} lines${expandHint()}`));
 		}
 	}
 
 	const summary: string[] = [];
-	for (const [status, label] of [["error", "failed"], ["cancelled", "cancelled"], ["running", "running"]] as const) {
-		const count = calls.filter((call) => call.status === status).length;
-		if (count > 0) summary.push(theme.fg(status === "error" ? "error" : "muted", `${count} ${label}`));
-	}
-	if (calls.length > 0) summary.push(`${calls.length} calls`);
+	if (errorCount > 0) summary.push(theme.fg("error", `${errorCount} failed`));
+	if (cancelledCount > 0) summary.push(theme.fg("muted", `${cancelledCount} cancelled`));
+	if (runningCount > 0) summary.push(theme.fg("muted", `${runningCount} running`));
+	if (totalCalls > 0) summary.push(`${totalCalls} calls`);
 	const duration = context.durationMs ?? (!context.isPartial && header ? Number(header[1]) * 1000 : undefined);
 	if (duration !== undefined) summary.push(`took ${formatDuration(duration)}`);
-	const priced = calls.filter((call) => call.cost !== undefined);
-	if (priced.length > 0) {
-		const cost = priced.reduce((sum, call) => sum + (call.cost ?? 0), 0);
-		summary.push(`models ${formatCost(cost)}`);
-	}
+	if (hasCost) summary.push(`models ${formatCost(totalCost)}`);
 	const footer = summary.length > 0 ? [theme.fg("dim", `  ${summary.join(" · ")}`)] : [];
 	if (!context.isPartial) {
 		const notice = imageNotice(result, context);
@@ -1453,11 +1533,11 @@ function renderCodemodeResult(result: TextResult, options: { expanded: boolean }
 	return boundedPreview(lines, footer, options.expanded, theme, context);
 }
 
-function shellRenderers(label: string, prompt: string) {
+function shellRenderers(label: string, prompt: string): ToolRenderers {
 	return {
-		renderShell: "self" as const,
-		renderCall(args: unknown, theme: Theme, context: RenderContext) {
-			const state = shellState(context);
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			const state = shellState(context as RenderContext);
 			if (context.executionStarted && state.startedAt === undefined) {
 				state.startedAt = Date.now();
 				state.endedAt = undefined;
@@ -1468,26 +1548,97 @@ function shellRenderers(label: string, prompt: string) {
 			const note = context.isPartial && state.startedAt !== undefined
 				? ` ${theme.fg("dim", `(${formatDuration(Date.now() - state.startedAt)})`)}`
 				: "";
-			return renderCallLine(label, `${prompt} ${command}${suffix}`, theme, context, note);
+			return renderCallLine(label, `${prompt} ${command}${suffix}`, theme, context as RenderContext, note);
 		},
-		renderResult: renderShellResult,
+		renderResult: renderShellResult as ToolRenderers["renderResult"],
 	};
 }
+
+const BUILT_IN_TOOL_RENDERERS: Record<string, ToolRenderers> = {
+	read: {
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			let summary = shortPath(context.cwd, stringArg(args, "path"));
+			const offset = numberArg(args, "offset");
+			const limit = numberArg(args, "limit");
+			if (offset !== undefined || limit !== undefined) {
+				const range = [offset !== undefined ? `offset=${offset}` : "", limit !== undefined ? `limit=${limit}` : ""]
+					.filter(Boolean)
+					.join(", ");
+				summary += ` (${range})`;
+			}
+			return renderCallLine("Read", summary, theme, context as RenderContext);
+		},
+		renderResult: renderBuiltinResult as ToolRenderers["renderResult"],
+	},
+	bash: shellRenderers("Bash", "$"),
+	grep: {
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			const pattern = oneLine(stringArg(args, "pattern"), 48) || "...";
+			const path = shortPath(context.cwd, stringArg(args, "path") || ".");
+			const glob = stringArg(args, "glob");
+			const suffix = glob ? ` (${oneLine(glob, 32)})` : "";
+			return renderCallLine("Grep", `/${pattern}/ in ${path}${suffix}`, theme, context as RenderContext);
+		},
+		renderResult: renderBuiltinResult as ToolRenderers["renderResult"],
+	},
+	find: {
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			const pattern = oneLine(stringArg(args, "pattern"), 48) || "...";
+			const path = shortPath(context.cwd, stringArg(args, "path") || ".");
+			const limit = numberArg(args, "limit");
+			const suffix = limit === undefined ? "" : ` (limit ${limit})`;
+			return renderCallLine("Find", `${pattern} in ${path}${suffix}`, theme, context as RenderContext);
+		},
+		renderResult: renderBuiltinResult as ToolRenderers["renderResult"],
+	},
+	ls: {
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			const path = shortPath(context.cwd, stringArg(args, "path") || ".");
+			const limit = numberArg(args, "limit");
+			const suffix = limit === undefined ? "" : ` (limit ${limit})`;
+			return renderCallLine("List", `${path}${suffix}`, theme, context as RenderContext);
+		},
+		renderResult: renderBuiltinResult as ToolRenderers["renderResult"],
+	},
+	write: {
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			return renderFileChangeCall("Write", args, theme, context as RenderContext);
+		},
+		renderResult: renderWriteEditResult as ToolRenderers["renderResult"],
+	},
+	edit: {
+		renderShell: "self",
+		renderCall(args, theme, context) {
+			return renderFileChangeCall("Edit", args, theme, context as RenderContext);
+		},
+		renderResult: renderWriteEditResult as ToolRenderers["renderResult"],
+	},
+};
 
 function registerToolRenderers(pi: ExtensionAPI): void {
 	if (typeof pi.registerToolRenderer !== "function") return;
 	pi.registerToolRenderer((name, next) => {
 		const native = next();
+		const builtIn = BUILT_IN_TOOL_RENDERERS[name];
+		if (builtIn) return { ...native, ...builtIn };
 		if (name === "codemode") return {
-			...native, renderShell: "self", renderCall: renderCodemodeCall, renderResult: renderCodemodeResult,
+			...native,
+			renderShell: "self",
+			renderCall: renderCodemodeCall as ToolRenderers["renderCall"],
+			renderResult: renderCodemodeResult as ToolRenderers["renderResult"],
 		};
 		if (name === "powershell") return { ...native, ...shellRenderers("PowerShell", "PS>") };
 		// Without a definition Pi bypasses the component's renderer hooks on resume.
 		if (native || keepsOwnRenderer(name) || SUBAGENT_HELPERS.has(name)) return native;
 		return {
 			renderShell: "self",
-			renderCall: (args, theme, context) => renderCallLine(genericLabel(name), genericSummary(args), theme, context),
-			renderResult: renderGenericResult,
+			renderCall: (args, theme, context) => renderCallLine(genericLabel(name), genericSummary(args), theme, context as RenderContext),
+			renderResult: renderGenericResult as ToolRenderers["renderResult"],
 		};
 	});
 }
@@ -1496,7 +1647,6 @@ const BUILT_IN_TOOL_NAMES = new Set(["read", "bash", "write", "edit", "find", "g
 const SUBAGENT_TOOL_NAMES = new Set(["Agent", "subagent"]);
 const SUBAGENT_HELPERS = new Set(["subagents_enable", "bg_wait", "subagent_supervisor", "contact_supervisor"]);
 const NATIVE_RENDERER_TOOL_NAMES = new Set([...BUILT_IN_TOOL_NAMES, ...SUBAGENT_TOOL_NAMES]);
-const GENERIC_RENDERER_PATCH_VERSION = 5;
 
 type ToolRenderer = (...args: never[]) => Component;
 type RendererMethod = (this: { toolName?: unknown }) => ToolRenderer | undefined;
@@ -1564,12 +1714,17 @@ function patchUnknownToolRendering(): void {
 	const wrappedShell: ShellMethod = function (this: { toolName?: unknown; cwd?: unknown }) {
 		const name = typeof this.toolName === "string" ? this.toolName : "tool";
 		if (SUBAGENT_TOOL_NAMES.has(name)) return Reflect.apply(originalShell, this, []);
-		if (name === "todo" || usesTransparentToolShell(this.cwd)) return "self";
-		if (NATIVE_RENDERER_TOOL_NAMES.has(name)) return Reflect.apply(originalShell, this, []);
+		if (name === "todo") return "self";
+
+		// Fast path: tools already declaring renderShell: "self" avoid per-frame settings lookup.
+		const nativeShell = Reflect.apply(originalShell, this, []);
+		if (nativeShell === "self") return "self";
+		if (usesTransparentToolShell(this.cwd)) return "self";
+		if (NATIVE_RENDERER_TOOL_NAMES.has(name)) return nativeShell;
 
 		const callRenderer = Reflect.apply(originalCall, this, []) as ToolRenderer | undefined;
 		const resultRenderer = Reflect.apply(originalResult, this, []) as ToolRenderer | undefined;
-		if (callRenderer || resultRenderer) return Reflect.apply(originalShell, this, []);
+		if (callRenderer || resultRenderer) return nativeShell;
 		return "self";
 	};
 
@@ -1609,221 +1764,91 @@ function patchUnknownToolRendering(): void {
 	});
 }
 
-function registerBuiltInTools(pi: ExtensionAPI): void {
-	const cwd = process.cwd();
-	const tools = getBuiltInTools(cwd);
-
-	pi.registerTool({
-		...tools.read,
-		label: "read",
-		renderShell: "self",
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			return getBuiltInTools(ctx.cwd).read.execute(toolCallId, params, signal, onUpdate, ctx);
-		},
-		renderCall(args, theme, context) {
-			let summary = shortPath(context.cwd, stringArg(args, "path"));
-			const offset = numberArg(args, "offset");
-			const limit = numberArg(args, "limit");
-			if (offset !== undefined || limit !== undefined) {
-				const range = [offset !== undefined ? `offset=${offset}` : "", limit !== undefined ? `limit=${limit}` : ""]
-					.filter(Boolean)
-					.join(", ");
-				summary += ` (${range})`;
-			}
-			return renderCallLine("Read", summary, theme, context);
-		},
-		renderResult: renderBuiltinResult,
-	});
-
-	pi.registerTool({
-		...tools.bash,
-		label: "bash",
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			return getBuiltInTools(ctx.cwd).bash.execute(toolCallId, params, signal, onUpdate, ctx);
-		},
-		...shellRenderers("Bash", "$"),
-	});
-
-	pi.registerTool({
-		...tools.grep,
-		label: "grep",
-		renderShell: "self",
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			return getBuiltInTools(ctx.cwd).grep.execute(toolCallId, params, signal, onUpdate, ctx);
-		},
-		renderCall(args, theme, context) {
-			const pattern = oneLine(stringArg(args, "pattern"), 48) || "...";
-			const path = shortPath(context.cwd, stringArg(args, "path") || ".");
-			const glob = stringArg(args, "glob");
-			const suffix = glob ? ` (${oneLine(glob, 32)})` : "";
-			return renderCallLine("Grep", `/${pattern}/ in ${path}${suffix}`, theme, context);
-		},
-		renderResult: renderBuiltinResult,
-	});
-
-	pi.registerTool({
-		...tools.find,
-		label: "find",
-		renderShell: "self",
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			return getBuiltInTools(ctx.cwd).find.execute(toolCallId, params, signal, onUpdate, ctx);
-		},
-		renderCall(args, theme, context) {
-			const pattern = oneLine(stringArg(args, "pattern"), 48) || "...";
-			const path = shortPath(context.cwd, stringArg(args, "path") || ".");
-			const limit = numberArg(args, "limit");
-			const suffix = limit === undefined ? "" : ` (limit ${limit})`;
-			return renderCallLine("Find", `${pattern} in ${path}${suffix}`, theme, context);
-		},
-		renderResult: renderBuiltinResult,
-	});
-
-	pi.registerTool({
-		...tools.ls,
-		label: "ls",
-		renderShell: "self",
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			return getBuiltInTools(ctx.cwd).ls.execute(toolCallId, params, signal, onUpdate, ctx);
-		},
-		renderCall(args, theme, context) {
-			const path = shortPath(context.cwd, stringArg(args, "path") || ".");
-			const limit = numberArg(args, "limit");
-			const suffix = limit === undefined ? "" : ` (limit ${limit})`;
-			return renderCallLine("List", `${path}${suffix}`, theme, context);
-		},
-		renderResult: renderBuiltinResult,
-	});
-
-	pi.registerTool({
-		...tools.write,
-		label: "write",
-		renderShell: "self",
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const fp = stringArg(params, "path");
-			const absPath = resolve(ctx.cwd, fp);
-			const existed = existsSync(absPath);
-			let previousContent = "";
-			try {
-				if (existed) previousContent = readFileSync(absPath, "utf-8");
-			} catch { /* Keep the write usable when the old file cannot be read. */ }
-
-			const newContent = stringArg(params, "content");
-			const result = await getBuiltInTools(ctx.cwd).write.execute(toolCallId, params, signal, onUpdate, ctx);
-
-			const before = splitTextLines(previousContent);
-			const after = splitTextLines(newContent);
-			const plainDiff = formatTextChangeDiff(before, after, !existed);
-			const patch = diffRendererMode(ctx.cwd) === "plain" ? undefined : formatUnifiedPatch(fp, before, after, !existed);
-			attachDiffSummary(
-				result,
-				summarizeTextChange(before, after, !existed),
-				plainDiff,
-				await renderDeltaForPatch(patch, ctx.cwd),
-			);
-			return result;
-		},
-		renderCall(args, theme, context) {
-			return renderCallLine("Write", shortPath(context.cwd, stringArg(args, "path")), theme, context);
-		},
-		renderResult: renderWriteEditResult,
-	});
-
-	pi.registerTool({
-		...tools.edit,
-		label: "edit",
-		renderShell: "self",
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const result = await getBuiltInTools(ctx.cwd).edit.execute(toolCallId, params, signal, onUpdate, ctx);
-			const summary = summarizeEditResult(result);
-			if (summary) attachDiffSummary(result, summary, undefined, await renderDeltaForPatch(extractPatch(result), ctx.cwd));
-			return result;
-		},
-		renderCall(args, theme, context) {
-			const fp = shortPath(context.cwd, stringArg(args, "path"));
-			const edits = (args as Record<string, unknown>)?.edits as
-				| readonly { oldText?: string; newText?: string }[]
-				| undefined;
-			const editCount = Array.isArray(edits) ? edits.length : 0;
-			const countSuffix = editCount > 1 ? ` (${editCount} edits)` : "";
-			const header = `${statusDot(context, theme)} ${theme.fg("toolTitle", theme.bold("Edit"))} ${theme.fg("accent", safeResultText(fp).replace(/\n/g, " "))}${countSuffix}`;
-			return toolText(header);
-		},
-		renderResult: renderWriteEditResult,
-	});
+async function captureWriteSnapshot(filePath: string, cwd: string): Promise<WriteSnapshot> {
+	const absPath = resolveToolPath(filePath, cwd);
+	try {
+		const info = await stat(absPath);
+		if (!info.isFile()) return { existed: false, content: "" };
+		if (info.size > MAX_WRITE_DIFF_BYTES) return { existed: true, content: "", tooLarge: true };
+		return { existed: true, content: await readFile(absPath, "utf8") };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { existed: false, content: "" };
+		// Keep write usable when an existing file cannot be pre-read for diffing.
+		return { existed: true, content: "", tooLarge: true };
+	}
 }
 
 export default function (pi: ExtensionAPI): void {
-	patchSkillAutocomplete();
 	patchFirstMessageSpacing();
 	patchUnknownToolRendering();
-	patchAssistantThinkingLabel();
-	patchAssistantContentPadding();
-	registerBuiltInTools(pi);
+	patchAssistantThinking();
 	registerToolRenderers(pi);
 
+	const pendingWriteSnapshots = new Map<string, WriteSnapshot>();
+
+	const rememberWriteSnapshot = (toolCallId: string, snapshot: WriteSnapshot) => {
+		if (pendingWriteSnapshots.size >= MAX_PENDING_WRITE_SNAPSHOTS) {
+			const oldest = pendingWriteSnapshots.keys().next().value;
+			if (oldest !== undefined) pendingWriteSnapshots.delete(oldest);
+		}
+		pendingWriteSnapshots.set(toolCallId, snapshot);
+	};
+
+	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName !== "write" || event.parentToolCallId) return;
+		const fp = stringArg(event.input, "path");
+		if (!fp) return;
+		rememberWriteSnapshot(event.toolCallId, await captureWriteSnapshot(fp, ctx.cwd));
+	});
+
+	pi.on("tool_result", async (event) => {
+		const snapshot = event.toolName === "write" ? pendingWriteSnapshots.get(event.toolCallId) : undefined;
+		if (snapshot !== undefined) pendingWriteSnapshots.delete(event.toolCallId);
+
+		if (event.isError || event.parentToolCallId || event.toolName !== "write") return;
+		if (!snapshot || snapshot.tooLarge) return;
+
+		const newContent = stringArg(event.input, "content");
+		if (Buffer.byteLength(newContent, "utf8") > MAX_WRITE_DIFF_BYTES) return;
+
+		const summary: DiffSummary = !snapshot.existed
+			? { added: countTextLines(newContent), removed: 0, newFile: true }
+			: snapshot.content === newContent
+				? { added: 0, removed: 0, newFile: false }
+				: summarizeTextChange(splitTextLines(snapshot.content), splitTextLines(newContent), false);
+
+		return {
+			details: withDiffSummary(event.details, summary),
+		};
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
-		resetSettingsCache();
-		thinkingStates.clear();
-		ctx.ui.addAutocompleteProvider(createSkillTriggerProvider);
+		stopShellTimers();
+		pendingWriteSnapshots.clear();
+		refreshSettingsCache(ctx.cwd);
 		configureMinimalUi(ctx);
 	});
-	pi.on("before_agent_start", async (event, ctx) => {
-		resetSettingsCache();
+	pi.on("before_agent_start", async (_event, ctx) => {
+		refreshSettingsCache(ctx.cwd);
 		configureMinimalUi(ctx);
-		const section = "prompt" in event && typeof event.prompt === "string" && event.prompt.includes(SKILL_TRIGGER)
-			? buildReferencedSkillsSection(event.prompt, pi.getCommands())
-			: undefined;
-		const sections = event.systemPromptOptions?.sections;
-		if (sections) {
-			if (section) sections.referenced_skills = section;
-			else delete sections.referenced_skills;
-			return;
-		}
-		// Compatibility fallback for Pi versions before structured prompt options.
-		if (section && typeof event.systemPrompt === "string") {
-			return { systemPrompt: `${event.systemPrompt}\n\n<referenced_skills>\n${section}\n</referenced_skills>` };
-		}
 	});
 	pi.on("agent_start", async (_event, ctx) => {
 		configureMinimalUi(ctx);
 	});
 	pi.on("turn_start", async (_event, ctx) => {
-		resetSettingsCache();
+		refreshSettingsCache(ctx.cwd);
 		configureMinimalUi(ctx);
 	});
-	pi.on("session_shutdown", stopShellTimers);
+	pi.on("session_shutdown", () => {
+		stopShellTimers();
+		pendingWriteSnapshots.clear();
+		thinkingRuntime.getTheme = undefined;
+	});
 	pi.on("agent_end", async (_event, ctx) => {
 		stopShellTimers();
+		pendingWriteSnapshots.clear();
 		if (!ctx.hasUI) return;
 		ctx.ui.setWorkingVisible(false);
-	});
-
-	pi.on("message_update", async (event, _ctx) => {
-		const evt = (event as unknown as Record<string, unknown>)?.assistantMessageEvent as
-			| { type?: string }
-			| undefined;
-		if (!evt || typeof evt.type !== "string") return;
-
-		const msg = (event as unknown as Record<string, unknown>).message as Record<PropertyKey, unknown> | undefined;
-		if (!msg) return;
-		const key = thinkingMessageKey(msg as Record<string, unknown>);
-		if (!key) return;
-
-		if (evt.type === "thinking_start") {
-			thinkingStates.set(key, { active: true });
-		} else if (evt.type === "thinking_end") {
-			const state = thinkingStates.get(key);
-			if (!state?.active) return;
-			state.active = false;
-		}
-	});
-
-	pi.on("message_end", async (event, _ctx) => {
-		const msg = (event as unknown as Record<string, unknown>).message as Record<PropertyKey, unknown> | undefined;
-		if (!msg) return;
-		const key = thinkingMessageKey(msg as Record<string, unknown>);
-		if (!key) return;
-
-		thinkingStates.delete(key);
 	});
 }
