@@ -378,12 +378,6 @@ function installPromptFrame(ctx: ExtensionContext): void {
 		const editor = previous?.(tui, theme, keys) ?? new CustomEditor(tui, theme, keys, { embedWorkingStatus: true });
 		if (!editor.setPaddingX || !editor.borderColor || PROMPT_FRAME in editor) return editor;
 
-		let color: "bashMode" | "muted" = "muted";
-		let trackedChange: typeof editor.onChange;
-		const updateColor = (text: string) => {
-			color = text.trimStart().startsWith("!") ? "bashMode" : "muted";
-		};
-
 		// Reserve the frame inside Pi's own padding so wrapping, IME and mouse coordinates agree.
 		const prompt = " > ";
 		const inset = 1 + prompt.length;
@@ -413,18 +407,8 @@ function installPromptFrame(ctx: ExtensionContext): void {
 			const bottom = lines.findIndex((line, i) => i > 0 && !line.startsWith(spaces));
 			if (bottom < 2) return lines;
 
-			// Pi binds onChange after the factory returns. Only read the full draft on (re)binding.
-			if (!trackedChange || editor.onChange !== trackedChange) {
-				const onChange = editor.onChange;
-				updateColor(editor.getText());
-				trackedChange = (text) => {
-					updateColor(text);
-					onChange?.call(editor, text);
-				};
-				editor.onChange = trackedChange;
-			}
-			const palette = ui.theme;
-			const border = (s: string) => palette.fg(color, s);
+			// Pi updates this on thinking-level, theme and Bash mode changes.
+			const border = editor.borderColor ?? theme.borderColor;
 			const rule = "─".repeat(width);
 			const edge = (line: string, left: string, right: string) => line.includes(rule)
 				? border(left + rule.slice(2) + right)

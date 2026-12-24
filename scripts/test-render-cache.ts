@@ -1086,13 +1086,23 @@ console.log("OK  built-in renderers: all 7 built-ins use registerToolRenderer wi
 	await start();
 	assert(editor.render === framedRender, "another factory returning the same editor caused double framing");
 
-	// Pi can rebind the callback and restore a draft before the next frame.
+	// Pi updates borderColor without changing the draft when the thinking level changes.
+	for (const level of ["off", "low", "high", "xhigh"] as const) {
+		const color = theme.getThinkingBorderColor(level);
+		editor.borderColor = color;
+		const [top, input, bottom] = editor.render(20);
+		assert(top === color("╭──────────────────╮") && bottom === color("╰──────────────────╯"), `wrong ${level} border`);
+		assert(input.startsWith(color("│")) && input.endsWith(color("│")), `wrong ${level} sides`);
+	}
 	let changes = 0;
-	editor.onChange = () => { changes++; };
+	editor.onChange = (text) => {
+		changes++;
+		existing.borderColor = text.trimStart().startsWith("!") ? theme.getBashModeBorderColor() : theme.getThinkingBorderColor("high");
+	};
 	editor.setText("  !echo hello");
 	assert(editor.render(48)[1].startsWith(theme.fg("bashMode", "│")), "restored bash draft lost its border color");
 	editor.setText("long draft\n".repeat(1000));
-	assert(editor.render(48)[1].startsWith(theme.fg("muted", "│")), "normal draft retained bash color");
+	assert(editor.render(48)[1].startsWith(theme.fg("thinkingHigh", "│")), "normal draft lost its thinking color");
 	assert(changes === 2, "prompt frame dropped or duplicated onChange");
 	const getText = editor.getText.bind(editor);
 	let reads = 0;
@@ -1118,7 +1128,13 @@ console.log("OK  built-in renderers: all 7 built-ins use registerToolRenderer wi
 
 	editor.setWorkingStatusIndicator({ renderInBorder: () => "Working…" } as never);
 	editor.setText("line\n".repeat(12));
-	const top = stripTerminalSequences(editor.render(48)[0]);
+	const workingColor = theme.getThinkingBorderColor("low");
+	editor.borderColor = workingColor;
+	const working = editor.render(48);
+	assert(working[0].startsWith(workingColor("╭")) && working[0].endsWith(workingColor("╮")), "working corners lost color");
+	assert(working.slice(1, -1).every((row) => row.startsWith(workingColor("│")) && row.endsWith(workingColor("│"))), "working sides lost color");
+	assert(working.at(-1) === workingColor("╰" + "─".repeat(46) + "╯"), "working bottom lost color");
+	const top = stripTerminalSequences(working[0]);
 	assert(top.includes("Working…") && top.includes("↑ 7 more"), "frame hid the working or scroll indicator");
 	editor.setText("");
 	editor.setAutocompleteProvider({
