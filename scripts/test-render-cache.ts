@@ -3,11 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-	AssistantMessageComponent, InteractiveMode, Theme, ToolExecutionComponent,
+	AssistantMessageComponent, CustomEditor, InteractiveMode, Theme, ToolExecutionComponent,
 	createReadToolDefinition, createBashToolDefinition, createPowerShellToolDefinition, createEditToolDefinition,
 	createWriteToolDefinition, createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
+	CURSOR_MARKER,
 	Editor,
 	getCapabilities,
 	getKeybindings,
@@ -20,7 +21,7 @@ import {
 	visibleWidth,
 	type Component,
 } from "@earendil-works/pi-tui";
-import { initTheme, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
+import { getEditorTheme, initTheme, theme } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import { createCodemodeToolDefinition } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/tool.js";
 import type { ToolRenderers, ToolRendererResolver } from "@earendil-works/pi-coding-agent";
 
@@ -1049,6 +1050,86 @@ console.log("OK  built-in renderers: all 7 built-ins use registerToolRenderer wi
 	);
 	assert(container.children.length === 2, "non-empty widget spacing changed");
 	console.log("OK  idle layout: native one-line editor gap is preserved");
+}
+
+// Decorate the active editor without replacing its input handling or framing autocomplete items.
+{
+	let requests = 0;
+	const tui = { requestRender() { requests++; }, terminal: { rows: 20 } };
+	const existing = new CustomEditor(tui as never, getEditorTheme(), testKeybindings as never, { embedWorkingStatus: true });
+	let activeFactory: (...args: unknown[]) => CustomEditor = () => existing;
+	let editor: CustomEditor | undefined;
+	const ui = {
+		theme, setWorkingIndicator() {}, setWorkingMessage() {}, setWorkingVisible() {},
+		getEditorComponent: () => activeFactory,
+		setEditorComponent(factory: typeof activeFactory) {
+			activeFactory = factory;
+			editor = factory(tui, getEditorTheme(), testKeybindings);
+		},
+	};
+	const start = async () => {
+		for (const handler of fakePi.events.get("session_start") ?? []) await handler({}, { mode: "tui", hasUI: true, cwd, ui });
+	};
+	await start();
+	assert(editor === existing, "prompt frame replaced the existing editor");
+	editor.focused = true;
+	editor.setPaddingX(0);
+	const empty = editor.render(20);
+	assert(empty[1].includes(` > ${CURSOR_MARKER}`), "prompt displaced the native IME marker");
+	assert(empty.map(stripTerminalSequences).join("\n") === "╭──────────────────╮\n│ >                │\n╰──────────────────╯", "unexpected prompt frame");
+
+	const installed = activeFactory;
+	const framedRender = editor.render;
+	await start();
+	assert(activeFactory === installed, "session restart wrapped the same factory twice");
+	activeFactory = () => existing;
+	await start();
+	assert(editor.render === framedRender, "another factory returning the same editor caused double framing");
+
+	// Pi can rebind the callback and restore a draft before the next frame.
+	let changes = 0;
+	editor.onChange = () => { changes++; };
+	editor.setText("  !echo hello");
+	assert(editor.render(48)[1].startsWith(theme.fg("bashMode", "│")), "restored bash draft lost its border color");
+	editor.setText("long draft\n".repeat(1000));
+	assert(editor.render(48)[1].startsWith(theme.fg("muted", "│")), "normal draft retained bash color");
+	assert(changes === 2, "prompt frame dropped or duplicated onChange");
+	const getText = editor.getText.bind(editor);
+	let reads = 0;
+	editor.getText = () => { reads++; return getText(); };
+	requests = 0;
+	for (let i = 0; i < 100; i++) {
+		editor.setPaddingX(0);
+		editor.render(48);
+	}
+	assert(requests === 0 && reads === 0, `stable prompt requested ${requests} renders and ${reads} full reads`);
+	editor.getText = getText;
+	console.log("OK  prompt performance: no duplicate framing, stable refresh requests or full draft reads");
+
+	editor.setText("你好世界🌍\n下一行");
+	for (const columns of [20, 9, 3, 14]) {
+		const rows = editor.render(columns);
+		assert(rows.every((row) => visibleWidth(row) <= columns), `editor overflow at ${columns} columns`);
+	}
+	const wrapped = editor.render(14).map(stripTerminalSequences);
+	assert(wrapped[1].startsWith("│ > 你好世") && wrapped[2].startsWith("│   界🌍"), "wrapped prompt misaligned");
+	editor.handleMouse({ type: "click", button: "left", x: 6, y: 1, width: 14 } as never);
+	assert(editor.getCursor().col === 1, "mouse coordinates ignored the prompt inset");
+
+	editor.setWorkingStatusIndicator({ renderInBorder: () => "Working…" } as never);
+	editor.setText("line\n".repeat(12));
+	const top = stripTerminalSequences(editor.render(48)[0]);
+	assert(top.includes("Working…") && top.includes("↑ 7 more"), "frame hid the working or scroll indicator");
+	editor.setText("");
+	editor.setAutocompleteProvider({
+		getSuggestions: async () => ({ items: [{ value: "reload", label: "reload" }], prefix: "/" }),
+		applyCompletion: () => { throw new Error("unexpected completion"); },
+	});
+	editor.handleInput("/");
+	await new Promise((resolve) => setImmediate(resolve));
+	const menu = editor.render(48).map(stripTerminalSequences);
+	assert(menu[2].startsWith("╰") && menu[3]?.includes("reload") && !menu[3].includes("│"), "autocomplete was framed as input");
+	console.log("OK  prompt frame: native editor, IME, wrapping, mouse, status and autocomplete preserved");
 }
 
 // Pi's native working indicator remains visible while the agent is streaming.

@@ -7,12 +7,14 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import {
 	AssistantMessageComponent,
+	CustomEditor,
 	InteractiveMode,
 	keyText,
 	ToolExecutionComponent,
 } from "@earendil-works/pi-coding-agent";
 import {
 	getCapabilities,
+	sliceByColumn,
 	Spacer,
 	Text,
 	truncateToWidth,
@@ -67,6 +69,7 @@ const THINKING_TEXT_TRUECOLOR = "\x1b[38;2;165;173;203m";
 const THINKING_TEXT_256COLOR = "\x1b[38;5;146m";
 const GENERIC_RENDERER_PATCH = Symbol.for("pi-cc-tools:minimal-renderer");
 const FIRST_MESSAGE_SPACER_PATCH = Symbol.for("pi-cc-tools:first-message-spacer");
+const PROMPT_FRAME = Symbol.for("pi-cc-tools:prompt-frame");
 const THINKING_PATCH = Symbol.for("pi-cc-tools:thinking-patch");
 const THINKING_PATCH_VERSION = 3;
 const THINKING_RUNTIME = Symbol.for("pi-cc-tools:thinking-runtime");
@@ -364,6 +367,83 @@ class ThinkingColor implements Component {
 function usesTransparentToolShell(cwd: unknown): boolean {
 	const mode = readSettings(typeof cwd === "string" ? cwd : process.cwd()).toolBackground;
 	return mode !== undefined && mode !== "default";
+}
+
+function installPromptFrame(ctx: ExtensionContext): void {
+	if (ctx.mode !== "tui") return;
+	const ui = ctx.ui;
+	const previous = ui.getEditorComponent();
+	if (previous && PROMPT_FRAME in previous) return;
+	const factory: NonNullable<typeof previous> = (tui, theme, keys) => {
+		const editor = previous?.(tui, theme, keys) ?? new CustomEditor(tui, theme, keys, { embedWorkingStatus: true });
+		if (!editor.setPaddingX || !editor.borderColor || PROMPT_FRAME in editor) return editor;
+
+		let color: "bashMode" | "muted" = "muted";
+		let trackedChange: typeof editor.onChange;
+		const updateColor = (text: string) => {
+			color = text.trimStart().startsWith("!") ? "bashMode" : "muted";
+		};
+
+		// Reserve the frame inside Pi's own padding so wrapping, IME and mouse coordinates agree.
+		const prompt = " > ";
+		const inset = 1 + prompt.length;
+		const spaces = " ".repeat(inset);
+		const setPadding = editor.setPaddingX.bind(editor);
+		let padding = 0;
+		let appliedPadding: number | undefined;
+		editor.setPaddingX = (value) => {
+			if (value === padding) return;
+			padding = value;
+			tui.requestRender();
+		};
+		const render = editor.render.bind(editor);
+		editor.render = (width) => {
+			// A single-column wrap can split a wide glyph. Drop the frame on very narrow panes.
+			const showFrame = width >= 2 * (inset + padding) + 4;
+			const nextPadding = showFrame ? inset + padding : 0;
+			if (appliedPadding !== nextPadding) {
+				appliedPadding = nextPadding;
+				setPadding(nextPadding);
+			}
+			if (width < 4) return render(4).map((line) => truncateToWidth(line, width, ""));
+			const lines = render(width);
+			if (!showFrame) return lines;
+
+			// Pi pads text rows but not borders, and appends completion rows after the bottom border.
+			const bottom = lines.findIndex((line, i) => i > 0 && !line.startsWith(spaces));
+			if (bottom < 2) return lines;
+
+			// Pi binds onChange after the factory returns. Only read the full draft on (re)binding.
+			if (!trackedChange || editor.onChange !== trackedChange) {
+				const onChange = editor.onChange;
+				updateColor(editor.getText());
+				trackedChange = (text) => {
+					updateColor(text);
+					onChange?.call(editor, text);
+				};
+				editor.onChange = trackedChange;
+			}
+			const palette = ui.theme;
+			const border = (s: string) => palette.fg(color, s);
+			const rule = "─".repeat(width);
+			const edge = (line: string, left: string, right: string) => line.includes(rule)
+				? border(left + rule.slice(2) + right)
+				: border(left) + sliceByColumn(line, 1, width - 2) + border(right);
+			const side = border("│");
+			const framed = [...lines];
+			framed[0] = edge(lines[0], "╭", "╮");
+			for (let i = 1; i < bottom; i++) {
+				const prefix = i === 1 ? prompt : spaces.slice(1);
+				framed[i] = side + prefix + lines[i].slice(inset, -1) + side;
+			}
+			framed[bottom] = edge(lines[bottom], "╰", "╯");
+			return framed;
+		};
+		Object.defineProperty(editor, PROMPT_FRAME, { value: true });
+		return editor;
+	};
+	Object.defineProperty(factory, PROMPT_FRAME, { value: true });
+	ui.setEditorComponent(factory);
 }
 
 function configureMinimalUi(ctx: ExtensionContext): void {
@@ -1827,6 +1907,7 @@ export default function (pi: ExtensionAPI): void {
 		stopShellTimers();
 		pendingWriteSnapshots.clear();
 		refreshSettingsCache(ctx.cwd);
+		installPromptFrame(ctx);
 		configureMinimalUi(ctx);
 	});
 	pi.on("before_agent_start", async (_event, ctx) => {
