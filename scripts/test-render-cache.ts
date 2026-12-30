@@ -1740,4 +1740,97 @@ assert(theme.getFgAnsi("thinkingText") === nativeThinkingColor, "extension mutat
 	console.log("OK  shell timer: 1s tick reuses live preview cache and cleans up on session_start");
 }
 
+// ── Antigravity mirror tools render as compact rows; subagents and Q&A stay native ──
+{
+	const nativeAgy: ToolRenderers = {
+		renderShell: "default",
+		renderCall: () => new Text("native agy call", 0, 0),
+		renderResult: () => new Text("native agy result", 0, 0),
+	};
+	const agy = (
+		name: string,
+		args: Record<string, unknown>,
+		result: Record<string, unknown>,
+		native: ToolRenderers | null = nativeAgy,
+	) => toolComponent(name, args, result, {
+		name,
+		label: name,
+		description: "test",
+		parameters: {},
+		...fakePi.resolveRenderers(name, native ?? undefined),
+	} as ToolDefinition);
+	const view = (component: ToolExecutionComponent, expanded = false) => {
+		component.setExpanded(expanded);
+		return plain(ensureArray(component.render(width)))
+			.split("\n").map((line) => line.trimEnd()).filter(Boolean).join("\n");
+	};
+	const text = (value: string, details?: unknown) => ({ content: [{ type: "text", text: value }], details });
+	const header = "Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\n\n";
+	const numbered = Array.from({ length: 8 }, (_, i) => `row-${i + 1}`).join("\n");
+
+	for (const name of ["agy_read", "agy_edit", "agy_write", "agy_bash", "agy_search", "agy_tool"]) {
+		assert(!fakePi.tools.has(name), `${name} executor was re-registered`);
+		assert(fakePi.resolveRenderers(name, nativeAgy)?.renderShell === "self", `${name} did not use the compact shell`);
+		assert(fakePi.resolveRenderers(name, undefined)?.renderCall, `${name} history without the thin client lost its renderer`);
+	}
+	assert(fakePi.resolveRenderers("agy_subagent", nativeAgy) === nativeAgy, "agy_subagent did not keep its native renderers");
+
+	const read = agy("agy_read", { path: join(cwd, "src/index.ts"), line: 10, limit: 20 }, text(header + numbered));
+	const readRows = view(read);
+	assert(readRows.startsWith("● Read src/index.ts (offset=10, limit=20)\n│ row-1"), `agy_read row: ${readRows}`);
+	assert(!readRows.includes("Created At") && !readRows.includes("row-4") && readRows.includes("+5 lines"), `agy_read preview: ${readRows}`);
+	assert(view(read, true).includes("row-8"), "agy_read did not expand");
+
+	const bash = view(agy("agy_bash", { command: "ls -la", title: "ls -la" }, text(header + numbered)));
+	assert(bash.startsWith("● Bash $ ls -la\n│ row-1") && !bash.includes("Created At") && !bash.includes("row-4"), `agy_bash: ${bash}`);
+	const definition = fakePi.resolveRenderers("agy_bash", nativeAgy)!;
+	const shellContext = { cwd, isPartial: false, isError: false, args: { command: "ls" }, state: {}, durationMs: 2500 };
+	const timed = definition.renderResult!(text("ok") as never, { expanded: false, isPartial: false } as never, theme, shellContext as never);
+	assert(plain(timed.render(width)).includes("took 2.5s"), "agy_bash lost the duration");
+
+	const mcp = view(agy("agy_bash", { title: "Run mcp_agy-fast_fast_batch_search", kind: "other" }, text(header + numbered)));
+	assert(mcp.startsWith("● MCP agy-fast_fast_batch_search\n│ row-1") && !mcp.includes("row-4"), `agy_bash without command: ${mcp}`);
+
+	const diffs = [{ path: join(cwd, "src/a.ts"), oldText: "alpha\nold-line\n", newText: "alpha\nnew-line\n" }];
+	const edit = agy("agy_edit", { path: join(cwd, "src/a.ts") }, text("Updated src/a.ts", { diffs }));
+	assert(view(edit) === "● Edit src/a.ts (+1 -1)", `agy_edit collapsed: ${view(edit)}`);
+	const expandedEdit = view(edit, true);
+	assert(expandedEdit.includes("old-line") && expandedEdit.includes("new-line"), `agy_edit expanded: ${expandedEdit}`);
+	assert(view(edit) === "● Edit src/a.ts (+1 -1)", "agy_edit did not collapse again");
+
+	const write = view(agy("agy_write", { title: "File src/new.ts" }, text("Updated src/new.ts", {
+		diffs: [{ path: "src/new.ts", oldText: "", newText: "one\ntwo\n" }],
+	})));
+	assert(write === "● Write src/new.ts (new file +2)", `agy_write: ${write}`);
+
+	const search = view(agy("agy_search", { query: "needle", path: join(cwd, "src") }, text(numbered)));
+	assert(search.startsWith('● Search "needle" in src\n│ row-1') && !search.includes("row-4"), `agy_search: ${search}`);
+
+	const planned = view(agy("agy_tool", { tool: "update_steps", title: "Update plan (1/3): write tests" }, text(numbered)));
+	assert(planned.startsWith("● Plan Update plan (1/3): write tests\n│ row-1") && !planned.includes("row-4"), `agy_tool: ${planned}`);
+	const toolError = view(agy("agy_tool", { tool: "manage_task", title: "Run manage_task" }, { ...text(header + "boom"), isError: true }));
+	assert(toolError === "● Task\n│ boom", `agy_tool error: ${toolError}`);
+
+	const questions = [{ question: "Which one?", answers: ["B"], status: "answered" }];
+	const asked = view(agy("agy_tool", { tool: "ask_question" }, text(numbered, { questions })));
+	assert(asked === "● Question\nnative agy result", `questions did not use the native renderer: ${asked}`);
+	const replayed = view(agy("agy_tool", { tool: "ask_question" }, text(numbered, { questions }), null));
+	assert(replayed.includes("row-8"), `questions were folded without the thin client: ${replayed}`);
+
+	const subagent = view(agy("agy_subagent", { agentRole: "research" }, text("done")));
+	assert(subagent.includes("native agy call") && subagent.includes("native agy result"), `agy_subagent: ${subagent}`);
+
+	// Streaming calls can arrive without arguments, content or details.
+	for (const name of ["agy_read", "agy_edit", "agy_write", "agy_bash", "agy_search", "agy_tool"]) {
+		const pending = new ToolExecutionComponent(name, `test-${name}-pending`, {}, { showImages: false }, {
+			name, label: name, description: "test", parameters: {}, ...fakePi.resolveRenderers(name, nativeAgy),
+		} as never, fakeUi as never, cwd);
+		assert(view(pending).startsWith("○ "), `${name} pending row: ${view(pending)}`);
+		pending.updateResult({ content: [] } as never, false);
+		assert(view(pending, true).startsWith("● "), `${name} without details: ${view(pending)}`);
+	}
+	for (const handler of fakePi.events.get("session_start") ?? []) await handler({}, { hasUI: false, cwd });
+	console.log("OK  antigravity: agy_* compact rows, native subagent and Q&A, partial input");
+}
+
 console.log("\nAll minimal-renderer checks passed.");

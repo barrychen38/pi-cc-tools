@@ -4,6 +4,7 @@
 
 ### Added
 
+- Compact rows for the `agy_read`, `agy_edit`, `agy_write`, `agy_bash`, `agy_search` and `agy_tool` mirror tools of `pi-antigravity-thin-client`; `agy_subagent` and question/answer results keep their native rendering. Load this package before the thin client, or Pi never asks it for these renderers.
 - Compact PowerShell output and restored-session previews for tools without a renderer, including offline MCP and tool search. Existing custom renderers retain priority.
 - Compact codemode presentation using Pi's public renderer API, with one collapsed script row, three nested-call/output preview rows, failure/cancellation counts, model costs, native image handling, and full-output paths. Expanded code and output obey the configured visual-row limit.
 - Regression coverage for Pi 1.11.0, including real sandbox text/console output and script errors, recorded Bash durations, narrow terminals, long JSON, terminal-control safety, and theme changes.

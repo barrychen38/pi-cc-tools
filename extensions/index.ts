@@ -8,8 +8,10 @@ import type { ExtensionAPI, ExtensionContext, Theme, ToolRenderers } from "@eare
 import {
 	AssistantMessageComponent,
 	CustomEditor,
+	generateDiffString,
 	InteractiveMode,
 	keyText,
+	renderDiff,
 	ToolExecutionComponent,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -1684,10 +1686,207 @@ const BUILT_IN_TOOL_RENDERERS: Record<string, ToolRenderers> = {
 	},
 };
 
+// ── Antigravity mirror tools (pi-antigravity-thin-client) ──
+// Display only. This extension must load before the thin client: Pi runs renderer
+// resolvers in load order, and the thin client does not call `next()` for `agy_*`.
+type AgyDiff = { path: string; oldText: string; newText: string };
+
+const AGY_TOOL_LABELS: Record<string, string> = {
+	ask_question: "Question",
+	update_steps: "Plan",
+	schedule: "Timer",
+	manage_task: "Task",
+	swarm: "Swarm",
+	post_message: "Swarm",
+	read_board: "Swarm",
+	swarm_wait: "Swarm",
+};
+const AGY_RUN_TITLE = /^(?:run|running)\s+(\S+?)\??$/i;
+const AGY_TIMESTAMP_HEADER = /^(?:(?:[ \t]*\n)*[ \t]*(?:Created|Completed) At:[ \t]*\S[^\n]*(?:\n|$))+(?:[ \t]*\n)*/;
+const agyContentCache = new WeakMap<readonly TextBlock[], readonly TextBlock[]>();
+
+// agy prefixes results with `Created At:` / `Completed At:` lines. Return the same
+// array for the same input so the live shell preview can reuse its component.
+function withoutAgyTimestamps(result: TextResult): TextResult {
+	let content = agyContentCache.get(result.content);
+	if (!content) {
+		let changed = false;
+		const stripped = result.content.map((block) => {
+			if (block.type !== "text" || typeof block.text !== "string") return block;
+			const text = block.text.replace(AGY_TIMESTAMP_HEADER, "");
+			if (text === block.text) return block;
+			changed = true;
+			return { ...block, text };
+		});
+		content = changed ? stripped : result.content;
+		agyContentCache.set(result.content, content);
+	}
+	return content === result.content ? result : { content, details: result.details };
+}
+
+function agyDetail(result: TextResult, key: "diffs" | "questions"): unknown[] {
+	const value = result.details && typeof result.details === "object"
+		? (result.details as Record<string, unknown>)[key]
+		: undefined;
+	return Array.isArray(value) ? value : [];
+}
+
+function isAgyDiff(value: unknown): value is AgyDiff {
+	if (!value || typeof value !== "object") return false;
+	const diff = value as Partial<AgyDiff>;
+	return typeof diff.path === "string" && typeof diff.oldText === "string" && typeof diff.newText === "string";
+}
+
+function renderAgyGenericCall(args: unknown, theme: Theme, context: RenderContext): Component {
+	const title = stringArg(args, "title");
+	const run = AGY_RUN_TITLE.exec(title)?.[1];
+	const name = stringArg(args, "tool") || run || (/^mcp[_:-]/.test(title) ? title : "");
+	if (/^mcp(?:__|:|[-_])/.test(name)) {
+		return renderCallLine("MCP", oneLine(name.replace(/^mcp[_:-]+/, "")), theme, context);
+	}
+	const label = name ? AGY_TOOL_LABELS[name] ?? genericLabel(name) : "Tool";
+	const detail = run || title === name ? "" : oneLine(title);
+	return renderCallLine(label, detail || genericSummary(args), theme, context);
+}
+
+function renderAgyFileResult(
+	toolName: string,
+	result: TextResult,
+	options: { expanded: boolean },
+	theme: Theme,
+	context: RenderContext,
+): Component {
+	const diffs = context.isPartial || context.isError ? [] : agyDetail(result, "diffs").filter(isAgyDiff);
+	if (diffs.length === 0) return renderWriteEditResult(withoutAgyTimestamps(result), options, theme, context);
+
+	const key = result.details as object;
+	let summary = editSummaryCache.get(key);
+	if (!summary) {
+		summary = {
+			added: 0,
+			removed: 0,
+			newFile: toolName === "agy_write" && diffs.every((diff) => diff.oldText === ""),
+		};
+		for (const diff of diffs) {
+			const change = summarizeTextChange(splitTextLines(diff.oldText), splitTextLines(diff.newText), false);
+			summary.added += change.added;
+			summary.removed += change.removed;
+		}
+		editSummaryCache.set(key, summary);
+	}
+
+	const state = fileChangeState(context);
+	state.callLine?.setSummary(summary);
+	const summaryLine = diffSummaryLine(summary, theme);
+	const header = !state.callLine && summaryLine ? branchLines([summaryLine], theme) : [];
+	if (!options.expanded) return header.length ? previewComponent(header, context) : emptyText();
+
+	const limit = expandedLimit(context.cwd);
+	const lines: string[] = [];
+	for (const diff of diffs) {
+		if (lines.length > limit) break;
+		if (diffs.length > 1) {
+			lines.push(theme.fg("accent", stripAllTerminalControls(shortPath(context.cwd, diff.path))));
+		}
+		const rendered = renderDiff(generateDiffString(diff.oldText, diff.newText).diff, { filePath: diff.path });
+		for (const line of rendered.split("\n", limit + 1)) lines.push(safeResultText(line));
+	}
+	return boundedPreview([...header, ...branchLines(lines, theme)], [], true, theme, context, header.length);
+}
+
+type AgyCallRenderer = (args: unknown, theme: Theme, context: RenderContext) => Component;
+type AgyResultRenderer = (
+	result: TextResult,
+	options: { expanded: boolean },
+	theme: Theme,
+	context: RenderContext,
+) => Component;
+
+function agyAdapter(renderCall: AgyCallRenderer, renderResult: AgyResultRenderer): ToolRenderers {
+	return {
+		renderShell: "self",
+		renderCall: renderCall as ToolRenderers["renderCall"],
+		renderResult: renderResult as ToolRenderers["renderResult"],
+	};
+}
+
+const agyCompactResult: AgyResultRenderer = (result, options, theme, context) =>
+	renderBuiltinResult(withoutAgyTimestamps(result), options, theme, context);
+const agyGenericResult: AgyResultRenderer = (result, options, theme, context) =>
+	renderGenericResult(withoutAgyTimestamps(result), options, theme, context);
+
+/** Compact adapters for the thin client's mirror tools; `agy_subagent` stays native. */
+function agyRenderers(name: string, native: ToolRenderers | undefined): ToolRenderers | undefined {
+	switch (name) {
+		case "agy_read":
+			return agyAdapter((args, theme, context) => {
+				const path = stringArg(args, "path");
+				let summary = path ? shortPath(context.cwd, path) : oneLine(stringArg(args, "title")) || "file";
+				const line = numberArg(args, "line");
+				const limit = numberArg(args, "limit");
+				if (line !== undefined || limit !== undefined) {
+					const range = [line !== undefined ? `offset=${line}` : "", limit !== undefined ? `limit=${limit}` : ""]
+						.filter(Boolean)
+						.join(", ");
+					summary += ` (${range})`;
+				}
+				return renderCallLine("Read", summary, theme, context);
+			}, agyCompactResult);
+		case "agy_bash": {
+			// agy also reports some non-shell tools (MCP calls) as `agy_bash` without a command.
+			const shell = shellRenderers("Bash", "$");
+			return agyAdapter(
+				(args, theme, context) => stringArg(args, "command")
+					? shell.renderCall!(args as never, theme, context as never)
+					: renderAgyGenericCall(args, theme, context),
+				(result, options, theme, context) => stringArg(context.args, "command")
+					? renderShellResult(withoutAgyTimestamps(result), options, theme, context)
+					: agyGenericResult(result, options, theme, context),
+			);
+		}
+		case "agy_edit":
+		case "agy_write": {
+			const label = name === "agy_edit" ? "Edit" : "Write";
+			return agyAdapter(
+				(args, theme, context) => {
+					const path = stringArg(args, "path") || stringArg(args, "title").replace(/^File\s+/, "");
+					return renderFileChangeCall(label, { path }, theme, context);
+				},
+				(result, options, theme, context) => renderAgyFileResult(name, result, options, theme, context),
+			);
+		}
+		case "agy_search":
+			return agyAdapter((args, theme, context) => {
+				const query = stringArg(args, "query");
+				const path = stringArg(args, "path");
+				let summary = query ? `"${oneLine(query, 48)}"` : oneLine(stringArg(args, "title")) || "...";
+				if (path && path !== query) summary += ` in ${shortPath(context.cwd, path)}`;
+				return renderCallLine("Search", summary, theme, context);
+			}, agyCompactResult);
+		case "agy_tool":
+			return agyAdapter(renderAgyGenericCall, (result, options, theme, context) => {
+				// Questions and answers stay readable: never fold them into the compact preview.
+				if (agyDetail(result, "questions").length === 0 && stringArg(context.args, "tool") !== "ask_question") {
+					return agyGenericResult(result, options, theme, context);
+				}
+				if (native?.renderResult) {
+					return native.renderResult(result as never, options as never, theme, context as never);
+				}
+				const lines = expandedLines(result, expandedLimit(context.cwd)).map((line) => theme.fg("toolOutput", line));
+				return boundedPreview(branchLines(lines, theme), [], true, theme, context);
+			});
+		default:
+			return undefined;
+	}
+}
+
 function registerToolRenderers(pi: ExtensionAPI): void {
 	if (typeof pi.registerToolRenderer !== "function") return;
 	pi.registerToolRenderer((name, next) => {
 		const native = next();
+		if (name === "agy_subagent") return native;
+		const agy = agyRenderers(name, native);
+		if (agy) return { ...native, ...agy };
 		const builtIn = BUILT_IN_TOOL_RENDERERS[name];
 		if (builtIn) return { ...native, ...builtIn };
 		if (name === "codemode") return {
